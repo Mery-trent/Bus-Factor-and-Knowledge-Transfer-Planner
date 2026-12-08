@@ -59,6 +59,26 @@ def cluster(payload):
         raise RuntimeError("SemArc did not produce cluster_result.json")
 
 
+def similarity_directory(payload, root=None):
+    work = Path(payload["work"]).resolve(strict=True)
+    work.relative_to((root or WORK_ROOT).resolve(strict=True))
+    project, commit = payload["project"], payload["commit"]
+    if not isinstance(project, str) or not re.fullmatch(r"[\w.-]+", project) or project in {".", ".."}:
+        raise ValueError("Invalid project name")
+    if not isinstance(commit, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", commit):
+        raise ValueError("Invalid snapshot commit")
+    if work.name != commit or work.parent.name != project or not work.is_dir():
+        raise ValueError("Similarity work must match the repository snapshot directory")
+    for name in ("CodeSem.json", "cluster_result.json"):
+        (work / name).resolve(strict=True).relative_to(work)
+    return work
+
+
+def similarity(payload):
+    work = similarity_directory(payload)
+    run_tool(["python", "/component_similarity.py", str(work), payload["project"], payload["commit"]])
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, data):
         body = json.dumps(data).encode()
@@ -74,7 +94,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "Not found"})
 
     def do_POST(self):
-        if self.path != "/cluster":
+        if self.path not in {"/cluster", "/similarity"}:
             return self.reply(404, {"error": "Not found"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -84,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("Expected a clustering request object")
             with JOB_LOCK:
-                cluster(payload)
+                (cluster if self.path == "/cluster" else similarity)(payload)
             self.reply(200, {"status": "completed"})
         except (ValueError, KeyError, TypeError) as exc:
             self.reply(400, {"error": str(exc)})
