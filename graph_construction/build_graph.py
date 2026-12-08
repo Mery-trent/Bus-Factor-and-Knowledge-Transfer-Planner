@@ -566,9 +566,17 @@ def build_knowledge_graph(repo:str,min_contributions:int=10):
         repo_data = json.load(f)
 
     enrichment_path = os.path.join(DATASET_DIR,"enrichment",f"{repo}.json")
-    with open(enrichment_path,"r",encoding="utf-8") as f:
-        enrichment = json.load(f)
-    require_review_coverage(enrichment)
+    enrichment = {}
+    if os.path.exists(enrichment_path):
+        with open(enrichment_path,"r",encoding="utf-8") as f:
+            enrichment = json.load(f)
+    # Use the established import so a long-running API that loaded reviews.py
+    # before optional-review support can still import this graph builder.
+    try:
+        require_review_coverage(enrichment)
+        reviews_collected = True
+    except ValueError:
+        reviews_collected = False
 
     structure_path = os.path.join(DATASET_DIR,"historical_structures","structures",f"{repo}.json")
     with open(structure_path,"r",encoding="utf-8") as f:
@@ -591,7 +599,7 @@ def build_knowledge_graph(repo:str,min_contributions:int=10):
             # Do not advertise a partially rebuilt graph as review-aware.
             driver.execute_query("""
                 MATCH (c:Component {name: $name, total_files: $total_files})
-                SET c.reviews_collected = false, c.reviews_scored = false,
+                SET c.reviews_collected = false, c.reviews_scored = false, c.contributions_scored = false,
                     c.review_repositories = [r IN coalesce(c.review_repositories, []) WHERE r <> $repo],
                     c.review_scored_repositories = [r IN coalesce(c.review_scored_repositories, []) WHERE r <> $repo]
             """, name=component["label"], total_files=len(component["nested"]), repo=repo)
@@ -608,14 +616,16 @@ def build_knowledge_graph(repo:str,min_contributions:int=10):
 
         # Resolve review-only developers before matching other activity relationships.
         # Remove reviews omitted by a refreshed source or an earlier cutoff.
-        driver.execute_query("""
-            MATCH (:Developer)-[r:REVIEW]->(:PR)
-            WHERE r.repository = $repo AND NOT r.review_id IN $review_ids
-            DELETE r
-        """, repo=repo, review_ids=[review["review_id"]
-                                  for pr in enrichment["prs"] for review in pr["reviews"]])
+        if reviews_collected:
+            driver.execute_query("""
+                MATCH (:Developer)-[r:REVIEW]->(:PR)
+                WHERE r.repository = $repo AND NOT r.review_id IN $review_ids
+                DELETE r
+            """, repo=repo, review_ids=[review["review_id"]
+                                      for pr in enrichment["prs"] for review in pr["reviews"]])
         for pr in enrichment.get("prs") or []:
-            create_reviews(driver, pr, repo)
+            if isinstance(pr.get("reviews"), list):
+                create_reviews(driver, pr, repo)
 
         # --- Create Edges ---
         create_commit(driver,repo,repo_data,structure,authors)
@@ -638,9 +648,9 @@ def build_knowledge_graph(repo:str,min_contributions:int=10):
         for component in components["structure"]:
             driver.execute_query("""
                 MATCH (c:Component {name: $name, total_files: $total_files})
-                SET c.reviews_collected = true,
-                    c.review_repositories = coalesce(c.review_repositories, []) + $repo
-            """, name=component["label"], total_files=len(component["nested"]), repo=repo)
+                SET c.review_repositories = coalesce(c.review_repositories, []) + CASE WHEN $collected THEN [$repo] ELSE [] END,
+                    c.reviews_collected = $collected OR size(coalesce(c.review_repositories, [])) > 0
+            """, name=component["label"], total_files=len(component["nested"]), repo=repo, collected=reviews_collected)
 
     finally:
         driver.close()
