@@ -47,11 +47,10 @@ def component_bus_factor(repo: str, component: str,p: float = 0.5) -> tuple[int,
         metadata, _, _ = driver.execute_query("""
             MATCH (c:Component {name: $component})
             WHERE EXISTS { MATCH (c)-[:HAS]->(f:File) WHERE f.id STARTS WITH $repo_prefix }
-            RETURN $repo IN coalesce(c.review_repositories, []) AS collected,
-                   $repo IN coalesce(c.review_scored_repositories, []) AS scored
+            RETURN $repo IN coalesce(c.review_repositories, []) AS collected
         """, component=component, repo=repo, repo_prefix=f"{repo}:")
-        if not metadata or any(not row["collected"] or not row["scored"] for row in metadata):
-            raise ValueError("Review-aware component scores unavailable; re-enrich, rebuild the graph, and recompute centrality.")
+        if not metadata:
+            raise ValueError("Component not found in the selected repository.")
         records, _, _ = driver.execute_query("""
             MATCH (d:Developer)-[r:CONTRIBUTES_TO]->(c:Component {name: $component})
             WHERE EXISTS {
@@ -111,7 +110,7 @@ def component_bus_factor(repo: str, component: str,p: float = 0.5) -> tuple[int,
         "truck_factor_contributors": contributors,
         "developers": developers,
         "contribution_loss": math.fsum(scores),
-        "reviews_collected": True,
+        "reviews_collected": all(row["collected"] for row in metadata),
     }
     destination = Path(ROOT) / "results" / repo / "component" / f"{component}.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -121,21 +120,20 @@ def component_bus_factor(repo: str, component: str,p: float = 0.5) -> tuple[int,
     return len(contributors), contributors
 
 
-def project_contribution_scores(repo: str) -> list[dict]:
+def project_contribution_scores(repo: str, *, output_dir=None, dataset_dir=None) -> list[dict]:
     """Return descending project scores from exports, counting each activity once.
 
-    Requires repository output and closure enrichment. All project participants
+    Requires repository output; enrichment and PR reviews are optional. All project participants
     are included, including contributors without commits or component matches.
     Known GitHub IDs combine multiple author emails; unresolved emails stay
     separate. Commit counts include repository history and PR commits.
     """
     if not repo or repo in {".", ".."} or any(c in repo for c in "/\\"):
         raise ValueError("repo must be a name, not a path")
-    with (Path(OUTPUT_DIR) / f"{repo}.json").open(encoding="utf-8") as source:
+    with (Path(output_dir or OUTPUT_DIR) / f"{repo}.json").open(encoding="utf-8") as source:
         data = json.load(source)
-    with (Path(DATASET_DIR) / "enrichment" / f"{repo}.json").open(encoding="utf-8") as source:
-        enrichment = json.load(source)
-    require_review_coverage(enrichment)
+    enrichment_path = Path(dataset_dir or DATASET_DIR) / "enrichment" / f"{repo}.json"
+    enrichment = json.loads(enrichment_path.read_text()) if enrichment_path.exists() else {}
 
     authors, _ = gather_authors(data)
     ids_by_email = {author["email"]: author["github_id"] for author in authors}
@@ -217,7 +215,7 @@ def project_contribution_scores(repo: str) -> list[dict]:
     for pr in enrichment.get("prs") or []:
         if pr["id"] not in pr_ids:
             continue
-        for review in pr["reviews"]:
+        for review in pr.get("reviews") or []:
             if review["review_id"] not in seen_reviews:
                 seen_reviews.add(review["review_id"])
                 developer(review["user"])["n_reviews"] += 1
@@ -243,6 +241,15 @@ def project_bus_factor(repo: str, p: float = 0.5) -> tuple[int, list[str]]:
     if not math.isfinite(p) or not 0 <= p < 1:
         raise ValueError("p must be a finite contribution fraction in [0, 1)")
     entries = project_contribution_scores(repo)
+    # Preserve truthful provenance for older API processes reading new results.
+    # This flag does not gate scoring when collection is missing or incomplete.
+    reviews_collected = False
+    try:
+        enrichment_path = Path(DATASET_DIR) / "enrichment" / f"{repo}.json"
+        require_review_coverage(json.loads(enrichment_path.read_text()))
+        reviews_collected = True
+    except (FileNotFoundError, ValueError):
+        pass
     selected = []
     for entry in entries:
         selected.append(entry)
@@ -256,7 +263,8 @@ def project_bus_factor(repo: str, p: float = 0.5) -> tuple[int, list[str]]:
         "contribution_loss": math.fsum(entry["contribution"] for entry in selected),
         "weights": {"commits": 5, "prs_open": 4, "prs_close": 4,
                     "comments": 2, "issue_comments": 1, "reviews": 3},
-        "reviews_collected": True,
+        "reviews_available": any(entry["n_reviews"] > 0 for entry in entries),
+        "reviews_collected": reviews_collected,
         "project_contribution_scores": entries,
     }
     destination = Path(ROOT) / "results" / repo / "project.json"
