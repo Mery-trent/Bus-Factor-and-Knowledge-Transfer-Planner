@@ -1,4 +1,5 @@
 import {defaultWeights, type ComponentImpactData, type FileImpact, type ImpactContributor, type ContributionWeights, type AnalysisData, type GraphData, type GraphNode, type GraphEdge, type NodeType} from "./types";
+import type { RecommendationData, RecommendationStrategy, TransferCandidate } from "./types";
 // An explicitly labeled, reproducible sample for exploring the interface offline.
 let seed = 173;
 const random = () => {seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646;};
@@ -47,7 +48,7 @@ export function demoAnalysis(p: number, weights: ContributionWeights = defaultWe
     for (const entry of ranked) {sum += entry.contribution; selected.push(entry); if (sum > p) break;}
     return {bus_factor: selected.length, developers: selected, contribution_loss: sum, contributors: ranked.length, all_developers: ranked, source: "Illustrative sample"};
   }
-  return {repo: "Sample repository", p, weights: {...weights}, project: score([.24, .19, .15, .13, .10, .08, .06, .05]), components: names.map((name, i) => ({id: `c${i}`, name, files: nodes.filter(n => n.id.startsWith(`f${i}-`)).length, ...score(i % 3 === 0 ? [.68, .20, .12] : i % 3 === 1 ? [.39, .31, .18, .12] : [.24, .22, .19, .16, .11, .08], i)})), notes: []};
+  return {reviews_available: true, repo: "Sample repository", p, weights: {...weights}, project: score([.24, .19, .15, .13, .10, .08, .06, .05]), components: names.map((name, i) => ({id: `c${i}`, name, files: nodes.filter(n => n.id.startsWith(`f${i}-`)).length, ...score(i % 3 === 0 ? [.68, .20, .12] : i % 3 === 1 ? [.39, .31, .18, .12] : [.24, .22, .19, .16, .11, .08], i)})), notes: []};
 }
 
 export function demoComponentImpact(componentId: string, p: number, weights: ContributionWeights): ComponentImpactData {
@@ -66,9 +67,38 @@ export function demoComponentImpact(componentId: string, p: number, weights: Con
   });
   const total = contributors.reduce((sum,d) => sum + d.weighted_score,0);
   const lost = removed.reduce((sum,d) => sum + d.weighted_score,0);
-  return {component:{id:componentId,name:component.name}, repo:"Sample repository", p, weights, removed_ids:[...removedIds], removed_developers:removed, contributors:contributors.map(d => ({...d,removed:removedIds.has(d.developer_id)})), contribution_loss:component.contribution_loss,
+  return {reviews_available:true,component:{id:componentId,name:component.name}, repo:"Sample repository", p, weights, removed_ids:[...removedIds], removed_developers:removed, contributors:contributors.map(d => ({...d,removed:removedIds.has(d.developer_id)})), contribution_loss:component.contribution_loss,
     before:{weighted_score:total,contributors:contributors.length,covered_files:files.filter(f => f.before_authors > 0).length},
     after:{weighted_score:total-lost,contributors:contributors.length-removed.length,covered_files:files.filter(f => f.after_authors > 0).length},
     file_count:files.length,newly_uncovered:files.filter(f => f.status === "uncovered").length,reduced_files:files.filter(f => f.status === "reduced").length,unmapped_files:files.filter(f => f.status === "unmapped").length,files,
     graph:{nodes:graphNodes,edges:[...hasEdges,...commitEdges,...contributors.map(d => ({id:`impact:${d.developer_id}`,source:d.developer_id,target:componentId,type:"WEIGHTED_CONTRIBUTION",properties:{contribution:d.contribution}}))]}};
+}
+
+export function demoRecommendations(componentId: string, strategy: RecommendationStrategy, k: number, threshold: number,
+  weights: ContributionWeights, similarityWeight: number, coverageWeight: number): RecommendationData {
+  const components = demoAnalysis(.5, weights).components;
+  const target = components.find(c => c.id === componentId)!;
+  const candidates: TransferCandidate[] = [];
+  for (let d = 0; d < people.length; d++) {
+    const developerId = `d${d}`;
+    const share = target.all_developers?.find(e => e.developer_id === developerId)?.contribution || 0;
+    const known = components.flatMap((c, index) => {
+      const entry = c.all_developers?.find(e => e.developer_id === developerId);
+      return entry && entry.contribution >= threshold ? [{ index, activity: entry.weighted_score }] : [];
+    });
+    if (share >= threshold || !known.length) continue;
+    // Sample similarities are deliberately illustrative, never presented as embeddings.
+    const targetIndex = components.indexOf(target);
+    const similarity = known.reduce((sum, c) => sum + c.activity * Math.exp(-Math.abs(c.index - targetIndex) / 3), 0) /
+      known.reduce((sum, c) => sum + c.activity, 0);
+    const growth = 1 / known.length, gain = threshold - share;
+    const score = strategy === "contribution" ? gain : strategy === "coverage" ? growth :
+      (similarityWeight * similarity + coverageWeight * growth) / (similarityWeight + coverageWeight);
+    candidates.push({ developer_id: developerId, name: people[d], current_contribution: share,
+      contribution_gain: gain, known_components: known.length, known_components_after: known.length + 1,
+      coverage_growth: growth, similarity, score });
+  }
+  candidates.sort((a, b) => b.score - a.score || a.developer_id.localeCompare(b.developer_id));
+  return { component: target, strategy, candidates: candidates.slice(0, k), eligible_count: candidates.length,
+    semantic_available: true, semantic_reason: null, notes: ["Sample activity and similarity values are illustrative."] };
 }
