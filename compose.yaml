@@ -40,6 +40,7 @@ services:
     volumes:
       - ./dataset:/app/dataset
       - ./docker/semarc_worker.py:/worker.py:ro
+      - ./data_preprocessing/component_similarity.py:/component_similarity.py:ro
     networks:
       - clustering
     healthcheck:
