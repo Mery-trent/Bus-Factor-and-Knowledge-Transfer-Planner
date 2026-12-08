@@ -58,3 +58,12 @@ def require_review_coverage(enrichment):
             or any(not isinstance(pr, dict) or not isinstance(pr.get("reviews"), list) for pr in prs)):
         raise ValueError("Review coverage is missing or incomplete. Re-run PR enrichment (schema version 3), "
                          "then rebuild the graph and regenerate contribution scores.")
+
+
+def review_coverage_complete(enrichment):
+    """Collection provenance is optional for scoring, but required for pruning."""
+    try:
+        require_review_coverage(enrichment)
+        return True
+    except ValueError:
+        return False
