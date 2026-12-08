@@ -73,6 +73,69 @@ the API's dataset paths. No Docker socket is mounted in either container. Custom
 clustering output paths must stay inside `/app/dataset` so both containers can
 access them. Without `SEMARC_URL`, host CLI tools keep using `docker run`.
 
+## Run the complete dataset pipeline
+
+From the project root, run every supported repository in
+`dataset/truck_factors.json` with one command:
+
+```sh
+rtk proxy .venv/bin/python run_pipeline.py --provider genai
+```
+
+The script runs PR enrichment, developer resolution, component preparation and
+semantic similarities, then imports the graphs into Neo4j. After importing the
+graphs, it calculates component contributions once and saves project and
+component bus-factor analysis for each successful repository.
+
+Raw exports in `dataset/output/`, snapshot metadata and structures must already
+exist. Configure `GITHUB_TOKEN` or `GH_TOKEN` for uncached enrichment, the selected
+summary provider, and the Neo4j connection in `.env`. New clustering and missing
+semantic artifacts also need the existing SemArc image or configured worker.
+The script loads `.env` before initializing providers and worker routing.
+
+Preview local input readiness without API calls, model work, graph writes or
+report files:
+
+```sh
+rtk proxy .venv/bin/python run_pipeline.py --dry-run
+```
+
+Select one repository, or repeat `--repo` for several exact catalog names:
+
+```sh
+rtk proxy .venv/bin/python run_pipeline.py --repo ReactiveX-RxJava --provider genai
+```
+
+Use `--skip-enrichment` to use existing enrichment where available, including
+repositories without reviews. `--refresh-enrichment` fetches a new enrichment
+cache generation. `--recluster` reruns clustering and labels while retaining
+reusable summary checkpoints. `--model` overrides the provider's summary model,
+and `--p 0.5` sets the contribution-loss threshold.
+
+By default, matching complete enrichment and valid labeled clusters are reused.
+Semantic preparation reuses artifacts whose source hashes and model revision
+match. Graph imports and scores run again, so cached files do not incorrectly
+imply that the selected Neo4j database already contains the graph. Re-running
+the command after a failure reuses those artifacts and enrichment checkpoints.
+
+The terminal shows each stage. Detailed logs and a persistent `summary.json`
+appear under `results/.pipeline/batch-<run-id>/`. The report records completed,
+reused and explicitly skipped stages, warnings, and failures per repository.
+Results are `results/<repo>/project.json` and `results/<repo>/analysis.json`.
+The latter includes all component bus factors at the selected threshold.
+
+Unsupported primary languages are skipped. A repository failure does not stop
+other repositories, and the process exits nonzero if any repository fails.
+Missing semantic data produces a warning and leaves the first two knowledge
+transfer strategies available. Ctrl+C saves an interrupted report and retains
+completed artifacts. Finish dashboard processing jobs before starting the batch.
+
+Inside a rebuilt and running Compose API container, the equivalent command is:
+
+```sh
+rtk proxy docker compose exec -T api python run_pipeline.py --provider genai
+```
+
 ## Extract developers
 
 ```sh
@@ -284,6 +347,74 @@ Run the recovery tests with no API calls or Docker services:
 uv run --extra groq --extra genai python -m unittest discover -s tests
 ```
 
+## Knowledge transfer recommendations
+
+Expand a component in **Bus factor analysis** to recommend recipients. The
+knowledge threshold slider (initially 10%) defines when a developer knows a
+component: their normalized weighted contribution must reach that threshold.
+This is separate from the contribution-loss threshold used for bus factor.
+Recipients must know at least one other component and be below the threshold
+in the target. Prior contribution to the target is not required.
+
+Choose one of three strategies and a top-k limit:
+
+- **Largest contribution gain:** descending gap between the knowledge threshold
+  and the developer's existing contribution share.
+- **Largest relative coverage growth:** one new component divided by the number
+  of components already known.
+- **Similarity + coverage growth:** a normalized blend of semantic similarity
+  and relative growth. Similarity is averaged across known components using the
+  developer's raw weighted activity in each. Two sliders control the blend;
+  at least one must be positive.
+
+Each result represents an independent hypothetical transfer that qualifies one
+new component as known. It does not change history, redistribute contribution
+shares, or recalculate a projected bus factor. Equal ranking scores use stable
+developer identity order. Activity weights also affect eligibility and known
+component counts. Top k defaults to 5 and supports 1–100 results.
+
+Semantic similarities use the pinned
+[all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2)
+model on file functionality summaries, pooled into component vectors. The model
+is bundled during the SemArc image build; runtime embedding preparation runs
+offline. The snapshot artifact `component_similarity.json` includes the model
+revision and source hashes. Slider changes reuse the artifact. Missing, stale,
+or incomplete semantic data disables only the combined strategy.
+
+Rebuild the API and worker after updating, then prepare existing snapshots
+without rerunning source summaries or clustering:
+
+```sh
+docker compose up -d --build api semarc
+docker compose exec api python -m data_preprocessing.generate_clusters --repo ReactiveX-RxJava --prepare-similarity
+```
+
+New processing jobs also prepare similarities, including when clusters are
+already cached. Semantic preparation failures leave the other strategies
+available. The standalone Docker route supports the same command with
+`uv run python -m data_preprocessing.generate_clusters --repo REPOSITORY --prepare-similarity`.
+
+`GET /api/component-recommendations` accepts `repo`, `component_id`, `strategy`
+(`contribution`, `coverage`, `combined`), `k`, `knowledge_threshold` (0.01–1),
+the existing activity weights, `similarity_weight`, and `coverage_weight`.
+It returns ranked candidates, score explanations, eligible counts, notes, and
+semantic availability. Requests never start preprocessing or modify the graph.
+Repository exports in `dataset/output` scope PR activity when graph component
+nodes are shared across repositories. PR reviews are optional: missing review
+counts contribute zero, and components without review collection still support
+analysis, simulations, and recommendations. The PR reviews slider appears only
+when the repository has recorded review activity, independently of its weight.
+Project bus factor can also be calculated from the repository export when saved
+project scores are unavailable.
+
+Run the offline scoring, artifact integrity, and endpoint checks with:
+
+```sh
+uv run python -m unittest discover -s tests -p 'test_recommendations.py'
+cd frontend
+npm run build
+```
+
 ## Developer comments on pull requests
 
 Graph construction creates `(Developer)-[:COMMENTS]->(PR)` once per developer–PR
@@ -319,9 +450,11 @@ component scoring counts it once for each component modified by its PR. The
 dashboard's **PR reviews** slider adjusts this weight independently. Reviews
 affect contribution-loss simulations, while file author coverage uses commits.
 
-Old enrichment, graph data, and saved scores must be regenerated to include
-reviews. Missing collection is reported as unavailable rather than zero reviews.
-For an existing repository, run these commands in order from the project root:
+To add reviews to old enrichment, graph data, and saved scores, regenerate them.
+Reviews are optional for bus-factor analysis; missing or empty review data hides
+the PR reviews slider while other activities still determine the project score.
+To collect and include reviews for an existing repository, run these commands
+in order from the project root:
 
 ```sh
 uv run python -m data_preprocessing.enrich_prs --repo ReactiveX-RxJava
