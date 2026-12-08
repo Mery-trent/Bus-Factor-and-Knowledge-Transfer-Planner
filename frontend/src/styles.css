@@ -1551,6 +1551,49 @@ svg {
   gap: 20px;
   border-top: 1px solid #333649;
 }
+
+.knowledge-transfer {
+  padding: 24px 35px;
+  background: #191d2a;
+  border-top: 1px solid #333649;
+}
+.transfer-heading, .transfer-blend-heading { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+.transfer-heading h3 { font-size: 15px; font-weight: 550; color: #d2c4e6; }
+.transfer-heading p, .transfer-explanation, .transfer-blend p { font-size: 12px; color: #93a0b8; line-height: 1.7; margin-top: 7px; }
+.transfer-priority { color: #e9bd7e; background: #3b3028; border: 1px solid #614c32; border-radius: 5px; padding: 5px 8px; font-size: 11px; white-space: nowrap; }
+.transfer-controls { display: grid; grid-template-columns: minmax(190px, 1.4fr) 100px minmax(180px, 1fr); align-items: end; gap: 20px; margin-top: 22px; }
+.transfer-controls > label { display: flex; flex-direction: column; gap: 9px; font-size: 12px; color: #aebad0; min-width: 0; }
+.transfer-controls select, .transfer-controls input[type=number] { width: 100%; border: 1px solid #41465c; background: #111621; color: #c6cee0; border-radius: 5px; padding: 9px; min-height: 36px; font-size: 12px; }
+.transfer-controls input:focus-visible, .transfer-controls select:focus-visible { outline: 2px solid #b49be9; outline-offset: 2px; }
+.transfer-controls .weight-slider { padding-bottom: 3px; }
+.transfer-controls .weight-slider output, .transfer-weight-sliders output { color: #c7b2e8; }
+.transfer-blend { margin-top: 18px; border: 1px solid #353a4d; border-radius: 7px; padding: 15px 18px; }
+.transfer-blend-heading p { margin: 0; }
+.transfer-blend .button { padding: 6px 9px; font-size: 11px; }
+.transfer-weight-sliders { display: grid; grid-template-columns: 1fr 1fr; gap: 25px; margin-top: 15px; }
+.transfer-note { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: #b1a4c8; line-height: 1.8; margin-top: 13px; }
+.transfer-note svg { flex-shrink: 0; margin-top: 4px; }
+.transfer-error { color: #f0a7b3; font-size: 12px; line-height: 1.8; margin-top: 15px; }
+.transfer-count, .transfer-status { color: #91a3be; font-size: 12px; margin-top: 18px; line-height: 1.8; }
+.transfer-table-scroll { overflow-x: auto; margin-top: 12px; border: 1px solid #343b4e; border-radius: 7px; }
+.transfer-table { border-collapse: collapse; width: 100%; min-width: 770px; text-align: left; font-size: 12px; }
+.transfer-table th, .transfer-table td { padding: 13px 12px; color: #a7b4cd; border-bottom: 1px solid #2c3446; font-weight: 400; }
+.transfer-table thead th { background: #212738; font-size: 11px; color: #9babca; }
+.transfer-table tbody th { color: #d0c5e2; overflow-wrap: anywhere; max-width: 240px; }
+.transfer-table th small { display: block; color: #7e8da8; font-size: 10px; margin: 5px 0 0 24px; }
+.transfer-table tbody tr:last-child > * { border-bottom: 0; }
+.transfer-table td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.transfer-table td svg { display: inline; vertical-align: middle; margin: 0 5px; color: #7588a9; }
+.transfer-table .transfer-score { color: #c5afe7; font-weight: 550; }
+.transfer-rank { display: inline-block; width: 24px; color: #8590ab; }
+.transfer-method { color: #7e90ac; font-size: 11px; line-height: 1.9; margin-top: 15px; }
+@media (max-width: 800px) {
+  .knowledge-transfer { padding: 20px; }
+  .transfer-controls { grid-template-columns: minmax(170px, 1fr) 90px; gap: 16px; }
+  .transfer-controls > .weight-slider { grid-column: 1 / -1; }
+  .transfer-heading, .transfer-blend-heading { align-items: flex-start; flex-wrap: wrap; }
+}
+@media (max-width: 480px) { .transfer-weight-sliders { grid-template-columns: 1fr; } }
 .expanded-component > div {
   display: flex;
   flex-direction: column;
