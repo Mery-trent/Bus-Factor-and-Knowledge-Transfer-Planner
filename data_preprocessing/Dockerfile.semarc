@@ -22,6 +22,9 @@ RUN python -m pip install --no-cache-dir --no-deps torch==2.5.1 \
     && python -m nltk.downloader -d "$NLTK_DATA" punkt wordnet averaged_perceptron_tagger \
     && python -c 'from nltk import pos_tag, word_tokenize; from nltk.corpus import wordnet; pos_tag(word_tokenize("Testing.")); wordnet.synsets("test")'
 
+# Keep identity/revision in sync with component_similarity.py. Runtime is offline.
+RUN python -c 'from sentence_transformers import SentenceTransformer; import json; model="sentence-transformers/all-MiniLM-L6-v2"; revision="1110a243fdf4706b3f48f1d95db1a4f5529b4d41"; path="/opt/component-embedding-model"; SentenceTransformer(model, revision=revision, device="cpu").save(path); json.dump({"model":model,"revision":revision}, open(path+"/provenance.json","w"))'
+
 WORKDIR /semarc
 COPY SemArc.py cluster_project.py settings.py ./
 COPY algorithm/ algorithm/
