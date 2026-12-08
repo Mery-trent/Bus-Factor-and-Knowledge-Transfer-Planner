@@ -146,7 +146,6 @@ def weighted_degree(driver, commit_weight: float = 5.0, pr_weight_open: float = 
         sum(comments) AS n_comments,
         sum(issue_comments) AS n_issue_comments,
         sum(reviews) AS n_reviews
-    WHERE c.reviews_collected = true
 
     // Calculate weighted contribution score
     WITH
@@ -302,8 +301,9 @@ def weighted_degree(driver, commit_weight: float = 5.0, pr_weight_open: float = 
                 r.weight = entry.weighted_score
         """, entries=relationship_scores).consume()
         tx.run("""
-            MATCH (c:Component) WHERE c.reviews_collected = true
-            SET c.reviews_scored = true,
+            MATCH (c:Component)
+            SET c.contributions_scored = true,
+                c.reviews_scored = coalesce(c.reviews_collected, false),
                 c.review_scored_repositories = coalesce(c.review_repositories, [])
         """).consume()
 
