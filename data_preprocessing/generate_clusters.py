@@ -411,7 +411,9 @@ def run_container(work, *args):
     run_command([
         "docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none",
         "--user", f"{os.getuid()}:{os.getgid()}",
-        "--mount", f"type=bind,source={work},target=/run-data", SEMARC_IMAGE, *args,
+        "--mount", f"type=bind,source={work},target=/run-data",
+        "--mount", f"type=bind,source={ROOT / 'data_preprocessing/component_similarity.py'},target=/component_similarity.py,readonly",
+        SEMARC_IMAGE, *args,
     ])
 
 
@@ -484,6 +486,31 @@ def validate_clusters(clusters, files):
                            f"{len(unexpected)} unexpected, {duplicates} duplicated")
 
 
+def prepare_similarities(directory, project, commit):
+    """Explicit preprocessing only; recommendation GETs never start model work."""
+    from data_preprocessing.component_similarity import read_artifact
+    try:
+        read_artifact(directory, project, commit)
+        return
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
+    if SEMARC_URL:
+        request = Request(SEMARC_URL + "/similarity", method="POST",
+                          data=json.dumps({"work": str(directory.resolve()), "project": project, "commit": commit}).encode(),
+                          headers={"Content-Type": "application/json"})
+        try:
+            with build_opener(ProxyHandler({})).open(request, timeout=7200) as response:
+                if json.load(response).get("status") != "completed":
+                    raise RuntimeError("Semantic similarity preparation did not complete")
+        except HTTPError as exc:
+            raise RuntimeError("Semantic preparation failed. Rebuild the SemArc image and check its logs.") from exc
+        except (URLError, TimeoutError) as exc:
+            raise RuntimeError("Semantic preparation worker is unavailable. Check the SemArc worker.") from exc
+    else:
+        run_container(directory.resolve(), "python", "/component_similarity.py", "/run-data", project, commit)
+    read_artifact(directory, project, commit)
+
+
 def process_repo(project, metadata, language, output, summarizer):
     commit = metadata["selected_commit"]
     result_dir = output / project / commit
@@ -511,6 +538,11 @@ def process_repo(project, metadata, language, output, summarizer):
     write_json(result_dir / "metadata.json", run_metadata)
     create_cluster_labels(result_dir / "cluster_result.json", summarizer,
                           summary_cache_path=checkpoint.path)
+    try:
+        prepare_similarities(result_dir, project, commit)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+        # Preserve working clusters and the first two recommendation strategies.
+        print(f"Component similarity unavailable: {error}", flush=True)
     return {**run_metadata, "status": "completed", "output": str(result_dir)}
 
 
@@ -520,11 +552,23 @@ def main():
     parser.add_argument("--output", type=Path, help="Results directory (default: dataset/semarc_clusters)")
     parser.add_argument("--label-clusters", type=Path, help="Label an existing cluster_result.json only")
     parser.add_argument("--summary-cache", type=Path, help="Summary cache JSON for --label-clusters")
+    parser.add_argument("--prepare-similarity", action="store_true", help="Prepare cached similarities for --repo without rerunning summaries or clustering")
     providers = {"ollama": Ollama, "groq": Groq, "genai": GenAI}
     parser.add_argument("--provider", choices=tuple(providers), default="ollama")
     parser.add_argument("--model", help="Model name (default: qwen2.5:0.5b for Ollama, "
                         "openai/gpt-oss-20b for Groq, gemini-3.1-flash-lite for Gemini)")
     args = parser.parse_args()
+    if args.prepare_similarity:
+        if not args.repo or args.label_clusters or args.summary_cache or not re.fullmatch(r"[\w.-]+", args.repo) or args.repo in {".", ".."}:
+            parser.error("--prepare-similarity requires a valid --repo and cannot be combined with labeling options")
+        metadata = read_json(HISTORICAL / "metadata" / f"{args.repo}.json")
+        commit = metadata["selected_commit"]
+        if not re.fullmatch(r"[a-fA-F0-9]{40}", commit):
+            parser.error("Invalid snapshot commit")
+        directory = (args.output or DATASET / "semarc_clusters") / args.repo / commit
+        prepare_similarities(directory, args.repo, commit)
+        print(f"Prepared component similarities for {args.repo}")
+        return 0
     if args.model is not None and not args.model.strip():
         parser.error("--model must be a non-empty string")
     if args.label_clusters is not None and (args.repo is not None or args.output is not None):
