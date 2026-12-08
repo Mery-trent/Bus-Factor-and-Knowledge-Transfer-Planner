@@ -13,7 +13,7 @@ export const weightControls: {key: keyof ContributionWeights; label: string}[] =
   {key: "comment_weight", label: "PR comments"},
   {key: "issue_weight", label: "Issue comments"},
 ];
-export interface AnalysisData {weights: ContributionWeights; repo: string; p: number; project: Score | null; components: ComponentScore[]; notes: string[]}
+export interface AnalysisData {reviews_available: boolean; weights: ContributionWeights; repo: string; p: number; project: Score | null; components: ComponentScore[]; notes: string[]}
 export const colors: Record<NodeType, string> = {Component: "#d7ad64", Developer: "#b49be9", File: "#6db6ae", PR: "#e48e9c", Issue: "#7d9ed6"};
 export const nodeTypes = Object.keys(colors) as NodeType[];
 export async function request<T>(path: string, options?: RequestInit): Promise<T> {
@@ -24,10 +24,23 @@ export async function request<T>(path: string, options?: RequestInit): Promise<T
 export interface ImpactContributor extends Contributor {developer_id: string; weighted_score: number; removed?: boolean}
 export interface FileImpact {id: string; name: string; status: "uncovered" | "reduced" | "retained" | "unmapped"; before_authors: number; after_authors: number; before_commits: number; after_commits: number}
 export interface ComponentImpactData {
-  component: {id: string; name: string}; repo: string; p: number; weights: ContributionWeights;
+  component: {id: string; name: string}; repo: string; p: number; weights: ContributionWeights; reviews_available: boolean;
   removed_ids: string[]; removed_developers: ImpactContributor[]; contributors: ImpactContributor[];
   contribution_loss: number; before: {weighted_score: number; contributors: number; covered_files: number};
   after: {weighted_score: number; contributors: number; covered_files: number};
   file_count: number; newly_uncovered: number; reduced_files: number; unmapped_files: number;
   files: FileImpact[]; graph: GraphData;
+}
+
+export type RecommendationStrategy = "contribution" | "coverage" | "combined";
+export interface TransferCandidate {
+  developer_id: string; name?: string; email?: string; github_id?: number;
+  current_contribution: number; contribution_gain: number;
+  known_components: number; known_components_after: number;
+  coverage_growth: number; similarity: number | null; score: number;
+}
+export interface RecommendationData {
+  component: { id: string; name: string }; strategy: RecommendationStrategy;
+  candidates: TransferCandidate[]; eligible_count: number;
+  semantic_available: boolean; semantic_reason: string | null; notes: string[];
 }
