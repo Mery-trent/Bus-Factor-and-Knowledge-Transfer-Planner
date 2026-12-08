@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -178,6 +179,8 @@ def weighted_entries(entries, weights):
     """Reweight raw activities, then normalize within this project or component."""
     scored = []
     for entry in entries:
+        # Older exports/scores can omit optional review counts entirely.
+        entry = {**entry, "n_reviews": 0 if entry.get("n_reviews") is None else entry["n_reviews"]}
         if any(entry.get(field) is None for field in ACTIVITY_FIELDS.values()):
             raise ValueError("Raw activity counts are missing. Regenerate project contribution scores.")
         counts = [entry[field] for field in ACTIVITY_FIELDS.values()]
@@ -239,19 +242,27 @@ def analysis(repo, p, weights=None):
     if not any(weights.values()):
         notes.append("All activity weights are zero. No contributions are counted, so bus factors are zero.")
     saved = directory / "project.json"
+    project_reviews = False
     if saved.exists():
         data = json.loads(saved.read_text())
-        if data.get("reviews_collected") is not True:
-            notes.append("Project scores predate review collection. Re-enrich reviews, rebuild the graph, and regenerate project scores.")
-        elif "project_contribution_scores" in data:
+        if "project_contribution_scores" in data:
             try:
                 entries = weighted_entries(data["project_contribution_scores"], weights)
+                project_reviews = any(e["n_reviews"] > 0 for e in entries)
                 project = {**bus_factor(entries, p), "source": "Reweighted project activity counts"}
             except ValueError as exc:
                 notes.append(str(exc))
     if project is None:
-        notes.append(f"Project scores unavailable for these weights. Run: python -m coverage.coverage {repo}")
+        try:
+            from coverage.coverage import project_contribution_scores
+            entries = weighted_entries(project_contribution_scores(
+                repo, output_dir=ROOT / "dataset/output", dataset_dir=ROOT / "dataset"), weights)
+            project_reviews = any(e["n_reviews"] > 0 for e in entries)
+            project = {**bus_factor(entries, p), "source": "Reweighted repository activity export"}
+        except (OSError, ValueError, KeyError, TypeError):
+            notes.append(f"Project activity unavailable. Prepare the repository export or run: python -m coverage.coverage {repo}")
     components = []
+    component_reviews = False
     try:
         with driver() as db:
             metadata, _, _ = db.execute_query(Query("""
@@ -264,15 +275,10 @@ def analysis(repo, p, weights=None):
             for record in records:
                 entry = dict(record)
                 by_component.setdefault(entry.pop("component_id"), []).append(entry)
-            missing_reviews = False
             for component in metadata:
-                if component.get("reviews_collected") is not True:
-                    missing_reviews = True
-                    continue
                 entries = weighted_entries(by_component.get(component["id"], []), weights)
+                component_reviews |= any(e["n_reviews"] > 0 for e in entries)
                 components.append({**dict(component), **bus_factor(entries, p), "source": "Reweighted Neo4j activity counts"})
-            if missing_reviews:
-                notes.append("Some components lack review collection. Re-enrich reviews and rebuild the graph before calculating their scores.")
     except Exception:
         components = []
         notes.append("Live component activity unavailable. Reconnect to Neo4j to recalculate component weights.")
@@ -281,9 +287,13 @@ def analysis(repo, p, weights=None):
         if weights == DEFAULT_WEIGHTS:
             for path in sorted((directory / "component").glob("*.json")):
                 data = json.loads(path.read_text())
-                if data.get("reviews_collected") is True and data.get("p") == p:
+                if data.get("p") == p:
                     components.append({"id": data["component"], "name": data["component"], "files": None, "contributors": None, **data, "source": "Saved component result (default weights)"})
-    return {"repo": repo, "p": p, "weights": weights, "project": project, "components": sorted(components, key=lambda c: c["bus_factor"]), "notes": notes}
+    reviews_available = project_reviews or component_reviews
+    if not reviews_available:
+        notes.append("No PR review activity is available. Bus factors use the other recorded activities.")
+    return {"repo": repo, "p": p, "weights": weights, "project": project, "reviews_available": reviews_available,
+            "components": sorted(components, key=lambda c: c["bus_factor"]), "notes": notes}
 
 
 def summarize_component_impact(graph_data, entries, p):
@@ -346,8 +356,6 @@ def component_impact(repo, component_id, p, weights=None):
         if not metadata:
             raise ValueError("Component not found in the selected repository. Reconnect to Neo4j and refresh analysis.")
         component = metadata[0]["c"]
-        if component.get("reviews_collected") is not True or repo not in (component.get("review_repositories") or []):
-            raise ValueError("This component lacks review collection. Re-enrich reviews and rebuild the graph before simulating developer loss.")
         activity_query = COMPONENT_ACTIVITIES.replace("WHERE EXISTS {", "WHERE elementId(c) = $component_id AND EXISTS {", 1)
         activities, _, _ = db.execute_query(Query(activity_query, timeout=30), component_id=component_id, prefix=repo + ":", routing_="r")
         entries = weighted_entries([dict(record) for record in activities], weights)
@@ -376,7 +384,93 @@ def component_impact(repo, component_id, p, weights=None):
                 edges[edge_id] = {"id": edge_id, "type": "WEIGHTED_CONTRIBUTION", "source": dev_id, "target": component_id, "properties": {"contribution": entry["contribution"]}}
         graph_data = {"nodes": list(nodes.values()), "edges": list(edges.values())}
         result = summarize_component_impact(graph_data, entries, p)
-        return {**result, "component": {"id": component_id, "name": component["name"]}, "repo": repo, "p": p, "weights": weights}
+        return {**result, "component": {"id": component_id, "name": component["name"]}, "repo": repo, "p": p, "weights": weights,
+                "reviews_available": any(e["n_reviews"] > 0 for e in entries)}
+
+
+def recommendation_activity_query():
+    """Scope shared component nodes' activity to this repository's files and PRs."""
+    query = COMPONENT_ACTIVITIES.replace("(:PR)", "(pr:PR)")
+    query = query.replace("MATCH (d:Developer)-[r:COMMIT]->(f:File)<-[:HAS]-(c)",
+                          "MATCH (d:Developer)-[r:COMMIT]->(f:File)<-[:HAS]-(c)\n    WHERE f.id STARTS WITH $prefix")
+    # Each PR-based branch uses one fixed match line. Do not include activity
+    # from a different repository that happens to share a component node.
+    return "\n".join(line + ("\n    WHERE pr.id IN $pr_ids" if line.strip().startswith("MATCH (d:") and "(pr:PR)" in line else "")
+                     for line in query.splitlines())
+
+
+def component_similarities(repo, metadata, component_id):
+    from data_preprocessing.component_similarity import read_artifact
+    try:
+        snapshot = json.loads((ROOT / "dataset/historical_structures/metadata" / f"{repo}.json").read_text())["selected_commit"]
+        if not isinstance(snapshot, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", snapshot):
+            raise ValueError("Invalid snapshot")
+        artifact = read_artifact(ROOT / "dataset/semarc_clusters" / repo / snapshot, repo, snapshot)
+        mapping = {}
+        for c in metadata:
+            matches = [i for i, a in enumerate(artifact["components"])
+                       if a["label"] == c["name"] and set(a["files"]) == set(c["paths"])]
+            if len(matches) == 1:
+                mapping[c["id"]] = matches[0]
+        if component_id not in mapping:
+            raise ValueError("Graph and semantic component memberships differ")
+        return {key: artifact["similarities"][index][mapping[component_id]] for key, index in mapping.items()}, None
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return None, "Semantic analysis is required or out of date. Reprocess this repository to prepare component similarities."
+
+
+@lru_cache(maxsize=8)
+def repository_pr_ids(path, modified_ns, size):
+    """Retain only scoped identities, not the potentially large history export."""
+    source = json.loads(Path(path).read_text())
+    return [pr["id"] for pr in source.get("prs") or []]
+
+
+def component_recommendations(repo, component_id, strategy="contribution", k=5,
+                              threshold=.1, weights=None, similarity_weight=1, coverage_weight=1):
+    from api.recommendations import rank_recipients, validate_settings
+    repo = valid_repo(repo)
+    validate_settings(strategy, k, threshold, similarity_weight, coverage_weight)
+    weights = validate_weights(weights)
+    if not component_id or len(component_id) > 250:
+        raise ValueError("Select a valid component for knowledge transfer.")
+    # PR nodes use global GitHub IDs, while component nodes can be shared. The
+    # repository export provides the complete scoped PR identity set.
+    try:
+        path = ROOT / "dataset/output" / f"{repo}.json"
+        stat = path.stat()
+        pr_ids = repository_pr_ids(str(path), stat.st_mtime_ns, stat.st_size)
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ValueError("Repository history is unavailable. Reprocess this repository before requesting recommendations.") from None
+    with driver() as db:
+        records, _, _ = db.execute_query(Query("""
+            MATCH (c:Component)-[:HAS]->(f:File) WHERE f.id STARTS WITH $prefix
+            RETURN elementId(c) AS id, c.name AS name, collect(DISTINCT f.name) AS paths,
+                   (c.reviews_collected = true AND $repo IN coalesce(c.review_repositories, [])) AS reviews_collected
+        """, timeout=30), prefix=repo + ":", repo=repo, routing_="r")
+        metadata = [dict(r) for r in records]
+        selected = next((c for c in metadata if c["id"] == component_id), None)
+        if not selected:
+            raise ValueError("Component not found in the selected repository. Refresh analysis.")
+        records, _, _ = db.execute_query(Query(recommendation_activity_query(), timeout=30),
+                                         prefix=repo + ":", pr_ids=pr_ids, routing_="r")
+    raw = {c["id"]: [] for c in metadata}
+    for record in records:
+        entry = dict(record)
+        raw[entry.pop("component_id")].append(entry)
+    components = {key: weighted_entries(entries, weights) for key, entries in raw.items()}
+    similarities, reason = component_similarities(repo, metadata, component_id)
+    result = rank_recipients(components, component_id, strategy, k, threshold,
+                             similarity_weight, coverage_weight, similarities)
+    if not result["semantic_available"] and reason is None:
+        reason = "Semantic data does not cover every eligible developer's known components. Reprocess this repository."
+    notes = []
+    if not any(weights.values()):
+        notes.append("All activity weights are zero. No developers meet the knowledge threshold.")
+    return {**result, "repo": repo, "component": {"id": component_id, "name": selected["name"]},
+            "strategy": strategy, "k": k, "knowledge_threshold": threshold, "weights": weights,
+            "similarity_weight": similarity_weight, "coverage_weight": coverage_weight,
+            "semantic_reason": reason, "notes": notes}
 
 
 def query_graph(query, repo):
@@ -453,6 +547,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, graph(repo))
             if url.path == "/api/component-impact":
                 return self.reply(200, component_impact(repo, args.get("component_id", [""])[0], float(args.get("p", ["0.5"])[0]), {key: float(args.get(key, [str(default)])[0]) for key, default in DEFAULT_WEIGHTS.items()}))
+            if url.path == "/api/component-recommendations":
+                return self.reply(200, component_recommendations(
+                    repo, args.get("component_id", [""])[0], args.get("strategy", ["contribution"])[0],
+                    int(args.get("k", ["5"])[0]), float(args.get("knowledge_threshold", ["0.1"])[0]),
+                    {key: float(args.get(key, [str(default)])[0]) for key, default in DEFAULT_WEIGHTS.items()},
+                    float(args.get("similarity_weight", ["1"])[0]), float(args.get("coverage_weight", ["1"])[0])))
             if url.path == "/api/analysis":
                 return self.reply(200, analysis(repo, float(args.get("p", ["0.5"])[0]), {key: float(args.get(key, [str(default)])[0]) for key, default in DEFAULT_WEIGHTS.items()}))
             self.reply(404, {"error": "Endpoint not found."})
