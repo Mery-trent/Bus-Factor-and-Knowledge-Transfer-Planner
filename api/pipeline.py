@@ -62,9 +62,8 @@ def prerequisites(inspection, provider):
     blockers = []
     dataset, sha = inspection.get("dataset"), inspection.get("snapshot")
     if inspection.get("historical"):
-        for kind in ("output", "enrichment"):
-            if not (ROOT / "dataset" / kind / f"{dataset}.json").exists():
-                blockers.append(f"This historical snapshot needs dataset/{kind}/{dataset}.json. Prepare it using the existing export/enrichment commands.")
+        if not (ROOT / "dataset/output" / f"{dataset}.json").exists():
+            blockers.append(f"This historical snapshot needs dataset/output/{dataset}.json. Prepare it using the existing export commands.")
     elif not (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")):
         blockers.append("Set GITHUB_TOKEN or GH_TOKEN on the server to collect repository history. Search and language validation do not require a token.")
     cluster = ROOT / "dataset" / "semarc_clusters" / str(dataset) / str(sha) / "cluster_result.json"
@@ -166,12 +165,19 @@ def run_job(job_id):
         from data_preprocessing.generate_clusters import Ollama, Groq, GenAI, process_repo, validate_clusters, LANGUAGE_EXTENSIONS
         output = ROOT / "dataset" / "semarc_clusters"
         cluster = output / dataset / inspection["snapshot"] / "cluster_result.json"
+        semantic_note = None
         if cluster.exists():
             saved = json.loads(cluster.read_text())
             files = {path for paths in inspection["_structure"].values() for path in paths if Path(path).suffix in LANGUAGE_EXTENSIONS[language]}
             validate_clusters(saved, files)
             if not all(item.get("label") for item in saved["structure"]):
                 raise ValueError("Existing clusters lack labels. Generate labels before retrying this pipeline.")
+            from data_preprocessing.generate_clusters import prepare_similarities
+            try:
+                update(job_id, message="Preparing cached component similarities for knowledge transfer.")
+                prepare_similarities(cluster.parent, dataset, inspection["snapshot"])
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                semantic_note = "Semantic similarity is unavailable; contribution and coverage recommendations remain available. Rebuild the SemArc image and retry processing."
         else:
             output.mkdir(parents=True, exist_ok=True)
             summarizer = {"ollama": Ollama, "groq": Groq, "genai": GenAI}[provider]()
@@ -194,7 +200,12 @@ def run_job(job_id):
         from coverage.coverage import project_bus_factor
         project_bus_factor(dataset)
         completed.append("analysis")
-        update(job_id, status="completed", message="Repository graph and bus-factor analysis are ready.", completed_stages=completed)
+        from data_preprocessing.component_similarity import read_artifact
+        try:
+            read_artifact(cluster.parent, dataset, inspection["snapshot"])
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            semantic_note = "Semantic similarity is unavailable; contribution and coverage recommendations remain available. Rebuild the SemArc image and retry processing."
+        update(job_id, status="completed", message="Repository graph and bus-factor analysis are ready." + (" " + semantic_note if semantic_note else ""), completed_stages=completed)
     except Exception as exc:
         # Store a concise actionable message, never dump credentials or subprocess environments.
         message = str(exc)
