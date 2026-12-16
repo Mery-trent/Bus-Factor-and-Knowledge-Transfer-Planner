@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
@@ -15,6 +16,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING
 from urllib.request import ProxyHandler, Request, build_opener
@@ -147,7 +149,7 @@ def load_groq(model: str = GROQ_MODEL, temperature: float = 0.0) -> BaseChatMode
     return init_chat_model(model, model_provider="groq", temperature=temperature)
 
 
-def load_genai(model: str = GENAI_MODEL, temperature: float = 0.0) -> BaseChatModel:
+def load_genai(model: str = GENAI_MODEL, temperature: float = 0.0, *, max_retries=None) -> BaseChatModel:
     """Load a Gemini chat model without generating a completion.
 
     Set GOOGLE_API_KEY or GEMINI_API_KEY in the environment or a .env file.
@@ -165,7 +167,8 @@ def load_genai(model: str = GENAI_MODEL, temperature: float = 0.0) -> BaseChatMo
                            "Create a .env file or export one before loading a Gemini model.")
 
     return init_chat_model(model, model_provider="google_genai", temperature=temperature,
-                           api_key=api_key, vertexai=False)
+                           api_key=api_key, vertexai=False,
+                           **({"max_retries": max_retries} if max_retries is not None else {}))
 
 class SourceSummarizer:
     temperature = 0.0
@@ -176,6 +179,7 @@ class SourceSummarizer:
 
     def summarize(self, name, text, checkpoint=None):
         summaries = checkpoint.get_chunks(name, text) if checkpoint else []
+        routes = checkpoint.get_routes(name, text) if checkpoint else []
         chunk_count = (len(text) + SOURCE_CHUNK_SIZE - 1) // SOURCE_CHUNK_SIZE
         if summaries:
             kind = "file" if len(summaries) == chunk_count else "partial file"
@@ -186,8 +190,9 @@ class SourceSummarizer:
             if not summary:
                 raise RuntimeError(f"{self.provider} returned an empty summary for {name}")
             summaries.append(summary)
+            routes.append(dict(getattr(self, "last_inference", {"provider": self.provider, "model": self.model})))
             if checkpoint:
-                checkpoint.save_chunks(name, text, summaries)
+                checkpoint.save_chunks(name, text, summaries, routes=routes)
         if not text and checkpoint:
             checkpoint.save_chunks(name, text, [])
         return " ".join(summaries) or "Empty source file."
@@ -197,6 +202,7 @@ class SummaryCheckpoint:
     """Persist successful chunks independently of the temporary SemArc workspace."""
 
     def __init__(self, result_dir, summarizer):
+        self.lock = threading.RLock()
         self.configuration = {
             "version": CACHE_FORMAT_VERSION,
             "provider": summarizer.provider,
@@ -206,6 +212,8 @@ class SummaryCheckpoint:
             "user_prompt": "File: {name}\n\n{chunk}",
             "chunk_size": SOURCE_CHUNK_SIZE,
         }
+        if routing := getattr(summarizer, "routing_configuration", None):
+            self.configuration["routing"] = routing
         digest = hashlib.sha256(json.dumps(self.configuration, sort_keys=True).encode()).hexdigest()
         self.path = result_dir / "summary_cache" / f"{digest}.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -229,7 +237,24 @@ class SummaryCheckpoint:
             except (OSError, ValueError, UnicodeError) as error:
                 print(f"Warning: ignoring malformed checkpoint {self.path}: {error}", flush=True)
 
+    def get_routes(self, name, text):
+        with self.lock:
+            entry = self.files.get(name, {})
+            if entry.get("source_hash") != hashlib.sha256(text.encode()).hexdigest():
+                return []
+            chunks = self._get_chunks(name, text)
+            routes = entry.get("routes")
+            if routes is not None:
+                if len(routes) != len(chunks):
+                    raise ValueError(f"Summary route provenance is incomplete for {name}")
+                return [dict(route) for route in routes]
+            return [{"provider": self.configuration["provider"], "model": self.configuration["model"]} for _ in chunks]
+
     def get_chunks(self, name, text):
+        with self.lock:
+            return self._get_chunks(name, text)
+
+    def _get_chunks(self, name, text):
         entry = self.files.get(name, {})
         count = (len(text) + SOURCE_CHUNK_SIZE - 1) // SOURCE_CHUNK_SIZE
         if entry.get("source_hash") == hashlib.sha256(text.encode()).hexdigest():
@@ -238,12 +263,33 @@ class SummaryCheckpoint:
             print(f"Warning: ignoring excess cached chunks for {name}", flush=True)
         return []
 
-    def save_chunks(self, name, text, chunks):
-        self.files[name] = {
-            "source_hash": hashlib.sha256(text.encode()).hexdigest(),
-            "chunks": list(chunks),
-        }
-        write_json(self.path, {"configuration": self.configuration, "files": self.files})
+    def save_chunks(self, name, text, chunks, *, routes=None):
+        with self.lock:
+            self.files[name] = {
+                "source_hash": hashlib.sha256(text.encode()).hexdigest(),
+                "chunks": list(chunks),
+            }
+            if routes is not None:
+                if len(routes) != len(chunks):
+                    raise ValueError("Every saved summary chunk must have route provenance")
+                self.files[name]["routes"] = [dict(route) for route in routes]
+            write_json(self.path, {"configuration": self.configuration, "files": self.files})
+
+
+class RequestPacer:
+    """Share a request budget between independent cloud summary workers."""
+    def __init__(self, per_minute):
+        if not math.isfinite(per_minute) or per_minute <= 0:
+            raise ValueError("Summary requests per minute must be positive and finite")
+        self.interval, self.next_request, self.lock = 60 / per_minute, 0.0, threading.Lock()
+
+    def __call__(self):
+        with self.lock:
+            now = time.monotonic()
+            scheduled = max(now, self.next_request)
+            self.next_request = scheduled + self.interval
+        if scheduled > now:
+            time.sleep(scheduled - now)
 
 
 def rate_limit_retry_delay(error, retry_count):
@@ -357,6 +403,8 @@ class ChatSummarizer(SourceSummarizer):
         retries = 0
         while True:
             try:
+                if limiter := getattr(self, "request_pacer", None):
+                    limiter()
                 response = self.chat.invoke([
                     ("system", system_prompt),
                     ("human", prompt),
@@ -393,11 +441,12 @@ class GenAI(ChatSummarizer):
     provider = "genai"
     display_name = "Gemini"
 
-    def __init__(self, model=GENAI_MODEL):
+    def __init__(self, model=GENAI_MODEL, *, max_retries=None):
         super().__init__(model)
+        self.max_retries = max_retries
 
     def check_model(self):
-        self.chat = load_genai(self.model, temperature=self.temperature)
+        self.chat = load_genai(self.model, temperature=self.temperature, max_retries=self.max_retries)
 
     @staticmethod
     def is_rate_limit(error):
@@ -511,7 +560,15 @@ def prepare_similarities(directory, project, commit):
     read_artifact(directory, project, commit)
 
 
-def process_repo(project, metadata, language, output, summarizer):
+def process_repo(project, metadata, language, output, summarizer, *, summary_workers=1, requests_per_minute=None):
+    maximum_workers = 4
+    if type(summary_workers) is not int or not 1 <= summary_workers <= maximum_workers:
+        raise ValueError(f"Summary workers must be an integer from 1 to {maximum_workers}")
+    if summary_workers > 1 and summarizer.provider != "genai":
+        raise ValueError("Parallel source summaries in this pipeline require Gemini")
+    pacer = RequestPacer(requests_per_minute) if requests_per_minute else None
+    if pacer:
+        summarizer.request_pacer = pacer
     commit = metadata["selected_commit"]
     result_dir = output / project / commit
     result_dir.mkdir(parents=True, exist_ok=True)
@@ -520,11 +577,23 @@ def process_repo(project, metadata, language, output, summarizer):
         work = Path(scratch)
         source = work / "source" / project
         files = stage_source(metadata["github_url"], commit, language, work / "checkout", source)
-        summaries = []
-        for index, name in enumerate(files, 1):
+        clients = threading.local()
+        def summarize_file(item):
+            index, name = item
+            if summary_workers == 1:
+                client = summarizer
+            else:
+                if not hasattr(clients, "summarizer"):
+                    clients.summarizer = type(summarizer)(summarizer.model)
+                    clients.summarizer.check_model()
+                    if pacer:
+                        clients.summarizer.request_pacer = pacer
+                client = clients.summarizer
             print(f"{project}: summarizing {index}/{len(files)} {name}", flush=True)
             text = (source / name).read_text(encoding="utf-8", errors="replace")
-            summaries.append({"file": name, "Functionality": summarizer.summarize(name, text, checkpoint)})
+            return {"file": name, "Functionality": client.summarize(name, text, checkpoint)}
+        with ThreadPoolExecutor(max_workers=summary_workers) as executor:
+            summaries = list(executor.map(summarize_file, enumerate(files, 1)))
         codesem = {"summary": summaries}
         write_json(work / "CodeSem.json", codesem)
         write_json(result_dir / "CodeSem.json", codesem)
@@ -533,8 +602,21 @@ def process_repo(project, metadata, language, output, summarizer):
 
     run_metadata = {"name": project, "selected_commit": commit, "language": language,
                     "provider": summarizer.provider, "model": summarizer.model,
-                    "method": "SemArc", "source_file_count": len(files)}
-    write_json(result_dir / "cluster_result.json", clusters)
+                    "method": "SemArc", "source_file_count": len(files),
+                    "summary_workers": summary_workers, "requests_per_minute": requests_per_minute}
+    if routing := getattr(summarizer, "routing_configuration", None):
+        run_metadata["routing"] = routing
+    previous_path = result_dir / "cluster_result.json"
+    if previous_path.exists():
+        previous_groups = {tuple(sorted(item["name"] for item in group["nested"])): group
+                           for group in read_json(previous_path).get("structure", [])}
+        for group in clusters["structure"]:
+            previous = previous_groups.get(tuple(sorted(item["name"] for item in group["nested"])), {})
+            for field in ("label", "semantic_label", "label_provenance", "label_context_sha256", "label_configuration",
+                          "label_responses"):
+                if field in previous:
+                    group[field] = previous[field]
+    write_json(previous_path, clusters)
     write_json(result_dir / "metadata.json", run_metadata)
     create_cluster_labels(result_dir / "cluster_result.json", summarizer,
                           summary_cache_path=checkpoint.path)
@@ -667,21 +749,57 @@ def create_cluster_labels(cluster_result_path, summarizer, *, summary_cache_path
             context.append({"file": name, "summaries": entry["chunks"] or ["Empty source file."]})
         contexts.append(json.dumps(context, ensure_ascii=False, indent=2))
 
+    label_configuration = {"provider": summarizer.provider, "model": summarizer.model,
+                           "system_prompt": LABEL_SYSTEM_PROMPT,
+                           "routing": getattr(summarizer, "routing_configuration", None)}
+    used_labels = set()
     for group, context in zip(clusters["structure"], contexts):
         task = f"label for cluster {group['name']!r}"
+        context_hash = hashlib.sha256(context.encode()).hexdigest()
+        saved_label = group.get("label", "")
+        if (group.get("label_context_sha256") == context_hash
+                and group.get("label_configuration") == label_configuration
+                and saved_label and saved_label not in used_labels):
+            used_labels.add(saved_label)
+            print(f"Reusing {task}", flush=True)
+            continue
         print(f"Generating {task}", flush=True)
-        try:
-            response = summarizer.invoke_prompt(LABEL_SYSTEM_PROMPT, context, task=task)
-        except Exception as error:
-            raise RuntimeError(f"Failed to generate {task}: {error}") from error
-        if not isinstance(response, str):
-            raise ValueError(f"Invalid {task}: expected text")
-        label = response.strip().strip("\"'“”‘’").strip()
-        if (not label or len(label.splitlines()) != 1 or not 2 <= len(label.split()) <= 6
-                or any(mark in label for mark in ("`", "*"))
-                or re.match(r"^(?:#|>|-|\d+[.)])\s", label)):
-            raise ValueError(f"Invalid {task}: expected a plain label of 2–6 words")
+        correction = ""
+        responses = []
+        for attempt in range(3):
+            try:
+                response = summarizer.invoke_prompt(LABEL_SYSTEM_PROMPT, context if attempt == 0 else correction, task=task)
+            except Exception as error:
+                raise RuntimeError(f"Failed to generate {task}: {error}") from error
+            responses.append({"text": response, "provenance": dict(getattr(summarizer, "last_inference", {
+                "provider": summarizer.provider, "model": summarizer.model}))})
+            label = response.strip().strip("\"'“”‘’").strip() if isinstance(response, str) else ""
+            valid = (label and len(label.splitlines()) == 1 and 1 <= len(label.split()) <= 12
+                     and not any(mark in label for mark in ("`", "*"))
+                     and not re.match(r"^(?:#|>|-|\d+[.)])\s", label))
+            if valid:
+                break
+            correction = ("Shorten this component label to EXACTLY FOUR WORDS, retaining its responsibility. "
+                          "Return only the shortened label, without markup or explanation.\n\nLabel: "
+                          + json.dumps(response, ensure_ascii=False))
+        else:
+            raise ValueError(f"Invalid {task}: expected a plain label of at most 12 words after three attempts; "
+                             f"last response was {response!r}")
+        group["semantic_label"] = label
+        group["label_responses"] = responses
+        if label in used_labels:
+            label = f"{label} (component {group['name']})"
+            suffix = 2
+            while label in used_labels:
+                label = f"{group['semantic_label']} (component {group['name']}-{suffix})"
+                suffix += 1
         group["label"] = label
+        used_labels.add(label)
+        group["label_provenance"] = dict(getattr(summarizer, "last_inference", {
+            "provider": summarizer.provider, "model": summarizer.model}))
+        group["label_context_sha256"] = context_hash
+        group["label_configuration"] = label_configuration
+        write_json(cluster_result_path, clusters)
 
     write_json(cluster_result_path, clusters)
     return clusters
