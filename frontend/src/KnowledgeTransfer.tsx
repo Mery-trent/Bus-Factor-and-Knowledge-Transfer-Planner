@@ -8,7 +8,7 @@ const percent = (n: number) => `${(n * 100).toFixed(1)}%`;
 
 export default function KnowledgeTransfer({ repo, componentId, sample, weights, busFactor }: Props) {
   const id = useId();
-  const [strategy, setStrategy] = useState<RecommendationStrategy>("contribution");
+  const [strategy, setStrategy] = useState<RecommendationStrategy>("readiness");
   const [threshold, setThreshold] = useState(10), [k, setK] = useState("5");
   const [similarityWeight, setSimilarityWeight] = useState(1), [coverageWeight, setCoverageWeight] = useState(1);
   const [data, setData] = useState<RecommendationData | null>(null), [error, setError] = useState("");
@@ -44,6 +44,7 @@ export default function KnowledgeTransfer({ repo, componentId, sample, weights, 
     </header>
     <div className="transfer-controls">
       <label htmlFor={`${id}-strategy`}>Ranking strategy<select id={`${id}-strategy`} value={strategy} onChange={e => setStrategy(e.target.value as RecommendationStrategy)}>
+        <option value="readiness">Recipient readiness</option>
         <option value="contribution">Largest contribution gain</option><option value="coverage">Largest relative coverage growth</option>
         <option value="combined" disabled={data?.semantic_available === false}>Similarity + coverage growth</option>
       </select></label>
@@ -63,17 +64,17 @@ export default function KnowledgeTransfer({ repo, componentId, sample, weights, 
     {loading && <p role="status" className="transfer-status">Ranking eligible developers…</p>}
     {data && <>
       {data.notes.map(note => <p className="transfer-note" key={note}><Info size={14} />{note}</p>)}
-      {!data.semantic_available && <p className="transfer-note"><Info size={14} />{data.semantic_reason} Contribution gain and coverage growth remain available.</p>}
+      {!data.semantic_available && <p className="transfer-note"><Info size={14} />{data.semantic_reason}</p>}
       {!(strategy === "combined" && !data.semantic_available) && <>
         <p className="transfer-count" role="status">Showing {data.candidates.length} of {data.eligible_count} eligible developers · {sample ? "Illustrative sample" : "Hypothetical transfers"}</p>
-        {data.candidates.length ? <div className="transfer-table-scroll"><table className="transfer-table"><thead><tr><th scope="col">Rank / developer</th><th scope="col">Current share</th><th scope="col">Gain to threshold</th><th scope="col">Known components</th><th scope="col">Coverage growth</th>{strategy === "combined" && <th scope="col">Similarity</th>}<th scope="col">Ranking score</th></tr></thead><tbody>
+        {data.candidates.length ? <div className="transfer-table-scroll"><table className="transfer-table"><thead><tr><th scope="col">Rank / developer</th><th scope="col">Current share</th><th scope="col">Gain to threshold</th><th scope="col">Known components</th><th scope="col">Coverage growth</th>{strategy === "readiness" && <th scope="col">Weighted activity</th>}{strategy === "combined" && <th scope="col">Similarity</th>}<th scope="col">Ranking score</th></tr></thead><tbody>
           {data.candidates.map((c, i) => <tr key={c.developer_id}><th scope="row"><span className="transfer-rank">{i + 1}</span>{c.name || c.email || c.developer_id}{c.email && c.name && <small>{c.email}</small>}</th>
             <td>{percent(c.current_contribution)}</td><td title="Percentage points">+{(c.contribution_gain * 100).toFixed(1)} pp</td><td>{c.known_components} → {c.known_components_after}</td>
-            <td>+{percent(c.coverage_growth)}</td>{strategy === "combined" && <td>{c.similarity == null ? "—" : c.similarity.toFixed(3)}</td>}
+            <td>+{percent(c.coverage_growth)}</td>{strategy === "readiness" && <td>{c.weighted_activity?.toLocaleString(undefined, { maximumFractionDigits: 1 }) ?? "—"}</td>}{strategy === "combined" && <td>{c.similarity == null ? "—" : c.similarity.toFixed(3)}</td>}
             <td className="transfer-score">{strategy === "contribution" ? `+${(c.score * 100).toFixed(1)} pp` : strategy === "coverage" ? `+${percent(c.score)}` : c.score.toFixed(3)}</td></tr>)}
         </tbody></table></div> : <p className="transfer-status">No eligible developers at this threshold. Adjust the knowledge threshold or activity weights.</p>}
       </>}
     </>}
-    <p className="transfer-method">{strategy === "contribution" ? "Ranked by the gap between current contribution and the knowledge threshold; lower starting shares gain more." : strategy === "coverage" ? "Ranked by one new component divided by the number already known; narrower existing knowledge gives greater relative growth." : "Similarity averages known components using the developer’s weighted activity, then blends with relative coverage growth using your weights."} Equal scores use a stable developer identity order. Each result models one independent transfer; recorded contributions and bus factor stay unchanged.</p>
+    <p className="transfer-method">{strategy === "readiness" ? "Ranks eligible developers by weighted activity summed across this repository’s components." : strategy === "contribution" ? "Ranked by the gap between current contribution and the knowledge threshold; lower starting shares gain more." : strategy === "coverage" ? "Ranked by one new component divided by the number already known; narrower existing knowledge gives greater relative growth." : "Similarity averages known components using the developer’s weighted activity, then blends with relative coverage growth using your weights."} Each result models one independent transfer.</p>
   </section>;
 }
