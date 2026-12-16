@@ -1,0 +1,11 @@
+{
+  "version": "reviewed-automation-v1",
+  "reviewed_on": "2026-12-12",
+  "accounts": [
+    {"github_id": 65553080, "username": "codecov-commenter", "reason": "Self-described coverage comment bot", "source": "https://github.com/codecov-commenter"},
+    {"github_id": 1295093, "username": "CatchBot", "reason": "Self-described automated CI check-in bot", "source": "https://github.com/CatchBot"},
+    {"github_id": 89328645, "username": "step-security-bot", "reason": "Self-described bot account for creating security PRs", "source": "https://github.com/step-security-bot"},
+    {"github_id": 2354108, "username": "coveralls", "reason": "Vendor identifies this account as its commenter bot", "source": "https://docs.coveralls.io/faq.html"},
+    {"github_id": 8655789, "username": "codecov-io", "reason": "Vendor's documented operations bot", "source": "https://docs.codecov.com/docs/codecovyml-reference"}
+  ]
+}
