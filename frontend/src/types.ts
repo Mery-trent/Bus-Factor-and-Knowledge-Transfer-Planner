@@ -32,12 +32,13 @@ export interface ComponentImpactData {
   files: FileImpact[]; graph: GraphData;
 }
 
-export type RecommendationStrategy = "contribution" | "coverage" | "combined";
+export type RecommendationStrategy = "readiness" | "contribution" | "coverage" | "combined";
 export interface TransferCandidate {
   developer_id: string; name?: string; email?: string; github_id?: number;
   current_contribution: number; contribution_gain: number;
   known_components: number; known_components_after: number;
   coverage_growth: number; similarity: number | null; score: number;
+  weighted_activity?: number;
 }
 export interface RecommendationData {
   component: { id: string; name: string }; strategy: RecommendationStrategy;
