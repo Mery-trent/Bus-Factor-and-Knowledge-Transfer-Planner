@@ -8,6 +8,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+
+from config import repository_results
 import re
 import threading
 import uuid
@@ -19,7 +21,7 @@ JOBS = ROOT / "results" / ".pipeline" / "jobs"
 EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="repo-pipeline")
 LOCK = threading.Lock()
 PROVIDERS = {"ollama": "Local Ollama", "groq": "Groq", "genai": "Gemini"}
-STAGES = ["validate", "collect", "authors", "cluster", "graph", "centrality", "analysis"]
+STAGES = ["validate", "collect", "truck_factor", "authors", "cluster", "graph", "centrality", "analysis"]
 
 
 def now():
@@ -155,6 +157,13 @@ def run_job(job_id):
             atomic_json(historical / "structures" / f"{dataset}.json", inspection["_structure"])
             atomic_json(historical / "metadata" / f"{dataset}.json", inspection["_metadata"])
         completed.append("collect")
+        stage("truck_factor", "Running the commit-authorship baseline for the selected snapshot.")
+        from api.truck_factor import compare
+        comparison = compare(dataset, inspection["_metadata"])
+        baseline_note = (" Truck-Factor baseline failed; see dataset/comparisons for details."
+                         if comparison["truck_factor"]["status"] == "failed" else "")
+        if not baseline_note:
+            completed.append("truck_factor")
         stage("authors", "Resolving developers and counting their recorded activities.")
         from data_preprocessing.developers import gather_authors
         data = json.loads((ROOT / "dataset" / "output" / f"{dataset}.json").read_text())
@@ -199,13 +208,18 @@ def run_job(job_id):
         stage("analysis", "Calculating the project bus factor.")
         from coverage.coverage import project_bus_factor
         project_bus_factor(dataset)
+        project = json.loads((repository_results(ROOT, dataset) / "project.json").read_text())
+        # Reuse the baseline from this job, including a recorded failure, rather
+        # than retrying an expensive failed clone/build at the end of the job.
+        from api.truck_factor import save_comparison
+        save_comparison(dataset, inspection["_metadata"], comparison["truck_factor"], project)
         completed.append("analysis")
         from data_preprocessing.component_similarity import read_artifact
         try:
             read_artifact(cluster.parent, dataset, inspection["snapshot"])
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             semantic_note = "Semantic similarity is unavailable; contribution and coverage recommendations remain available. Rebuild the SemArc image and retry processing."
-        update(job_id, status="completed", message="Repository graph and bus-factor analysis are ready." + (" " + semantic_note if semantic_note else ""), completed_stages=completed)
+        update(job_id, status="completed", message="Repository graph and bus-factor analysis are ready." + baseline_note + (" " + semantic_note if semantic_note else ""), completed_stages=completed)
     except Exception as exc:
         # Store a concise actionable message, never dump credentials or subprocess environments.
         message = str(exc)
