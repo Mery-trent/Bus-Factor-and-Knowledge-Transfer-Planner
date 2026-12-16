@@ -1,7 +1,8 @@
 """Pure knowledge-transfer scoring; no graph writes or learning predictions."""
 import math
 
-STRATEGIES = {"contribution", "coverage", "combined"}
+STRATEGIES = {"contribution", "coverage", "combined", "readiness"}
+READINESS_WEIGHTS = (0.0, 0.0, 1.0)
 
 
 def validate_settings(strategy, k, threshold, similarity_weight, coverage_weight):
@@ -17,8 +18,9 @@ def validate_settings(strategy, k, threshold, similarity_weight, coverage_weight
         raise ValueError("Set at least one recommendation weight above zero.")
 
 
-def rank_recipients(components, target_id, strategy="contribution", k=5, threshold=.1,
-                    similarity_weight=1, coverage_weight=1, similarities=None):
+def rank_recipients(components, target_id, strategy="readiness", k=5, threshold=.1,
+                    similarity_weight=1, coverage_weight=1, similarities=None, *,
+                    readiness_weights=None):
     """components maps component IDs to complete, already weighted developer entries.
 
     similarities maps component IDs to similarity with the target. None means
@@ -27,11 +29,13 @@ def rank_recipients(components, target_id, strategy="contribution", k=5, thresho
     validate_settings(strategy, k, threshold, similarity_weight, coverage_weight)
     if target_id not in components:
         raise ValueError("Component not found in the selected repository.")
-    people, known = {}, {}
+    people, known, activity_by_person = {}, {}, {}
     for component_id, entries in components.items():
         for entry in entries:
             identity = entry["developer_id"]
             people[identity] = entry
+            if strategy == "readiness":
+                activity_by_person.setdefault(identity, []).append(entry["weighted_score"])
             if entry["contribution"] >= threshold:
                 known.setdefault(identity, {})[component_id] = entry["weighted_score"]
     target = {e["developer_id"]: e for e in components[target_id]}
@@ -56,6 +60,22 @@ def rank_recipients(components, target_id, strategy="contribution", k=5, thresho
     total = len(candidates)
     if strategy == "combined" and not available:
         return {"candidates": [], "eligible_count": total, "semantic_available": False}
+    if strategy == "readiness":
+        weights = READINESS_WEIGHTS if readiness_weights is None else readiness_weights
+        target_weight, semantic_weight = weights[:2]
+        activity_exponent = weights[2] if len(weights) == 3 else 1.0
+        activity = {c["developer_id"]: math.fsum(activity_by_person[c["developer_id"]]) for c in candidates}
+        highest = max(activity.values(), default=0)
+        for c in candidates:
+            c["weighted_activity"] = activity[c["developer_id"]]
+            target_familiarity = c["current_contribution"] / threshold
+            related_experience = max(0.0, c["similarity"] or 0.0)
+            relative_activity = c["weighted_activity"] / highest if highest else 0.0
+            c["score"] = relative_activity ** activity_exponent * (
+                1 + target_weight * target_familiarity + semantic_weight * related_experience
+            )
+        candidates.sort(key=lambda c: (-c["score"], -c["weighted_activity"], c["developer_id"]))
+        return {"candidates": candidates[:k], "eligible_count": total, "semantic_available": available}
     for c in candidates:
         c["score"] = (c["contribution_gain"] if strategy == "contribution" else
                       c["coverage_growth"] if strategy == "coverage" else
