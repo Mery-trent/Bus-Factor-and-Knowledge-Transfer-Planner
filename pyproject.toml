@@ -17,7 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+evaluation-plots = ["matplotlib>=3.10,<4", "seaborn>=0.13,<0.14"]
 genai = [
+    "jsonschema>=4,<5",
     "langchain>=1.0,<2",
     "langchain-google-genai>=4.5.1,<5",
     "python-dotenv>=1.0,<2",
