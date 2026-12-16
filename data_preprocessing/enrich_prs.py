@@ -73,6 +73,8 @@ def timestamp(value):
 
 
 def cutoff_for(project):
+    if project.get("cutoff"):
+        return timestamp(project["cutoff"]).isoformat()
     flag = project["extension_target"]
     if type(flag) is not bool:
         raise ValueError("extension_target must be a JSON boolean")
@@ -333,12 +335,12 @@ def prepare(project, input_dir, github_repo=None):
             by_number[record["number"]] = record["id"]
         eligible[key] = list(by_id.values())
         duplicates[key] = len(records) - len(by_id)
-    repository = github_repo or REPO_OVERRIDES.get(name, name.replace("-", "/", 1))
+    repository = github_repo or project.get("github_repository") or REPO_OVERRIDES.get(name, name.replace("-", "/", 1))
     if len(repository.split("/")) != 2 or not all(repository.split("/")):
         raise ValueError("GitHub repository must be owner/name")
     metadata = {"schema_version": SCHEMA_VERSION, "dataset_name": name,
                 "github_repository": repository, "cutoff": cutoff,
-                "extension_target": project["extension_target"],
+                "extension_target": project.get("extension_target"),
                 "source_file": str(source.resolve()), "source_sha256": source_hash,
                 "eligible_prs": len(eligible["prs"]), "eligible_issues": len(eligible["issues"]),
                 "duplicate_prs_skipped": duplicates["prs"], "duplicate_issues_skipped": duplicates["issues"],
