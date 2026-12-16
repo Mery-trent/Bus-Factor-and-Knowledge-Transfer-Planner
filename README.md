@@ -2,6 +2,32 @@
 
 Data collection and historical source clustering for the final project.
 
+For a new review-aware evaluation cohort, see the
+[repository selection script and criteria](repo_selection/README.md).
+Run `python -m repo_selection screen --help` for its CLI.
+
+LLM-as-a-judge results are stored in [`results/evaluation/`](results/evaluation/).
+For reproducible weighting experiments, see the [weight-sweep workflow](evaluation/weight_sweep.md).
+Run `rtk proxy .venv/bin/python -m evaluation sweep` to prepare the experiment without model calls.
+Each repository has an owner-qualified folder such as
+`jbeder--yaml-cpp/evaluation.json`, containing its complete judge results.
+Evidence, prompts, and separate numeric/contributor-set assessments are alongside
+that file. Cohort summaries are in `summary.json` and `summary.csv`; older judge
+experiments are preserved in `archive/`. Run
+`rtk proxy .venv/bin/python -m evaluation audit` to audit the current 30-repository results.
+
+
+## Repository organization
+
+- [`evaluation/`](evaluation/README.md): LLM judge, method comparisons, weight sweeps, reporting, and plots.
+- [`repo_selection/`](repo_selection/README.md): eligibility criteria, GitHub screening, cohort expansion, and collection.
+- `results/evaluation/`: saved judgments, experiments, and charts.
+- `results/repo_selection/`: frozen selection records, screening evidence, caches, and collection reports.
+- `dataset/`: repository exports and native method inputs; `tests/`: grouped workflow tests.
+
+Use `python -m evaluation --help` or `python -m repo_selection --help` from the project root.
+Run workflow tests with `python -m unittest discover -s tests -t .`.
+
 ## Start the backend stack with Docker Compose
 
 The root `compose.yaml` starts Neo4j, the SemArc worker, and `api.server`:
@@ -86,6 +112,12 @@ The script runs PR enrichment, developer resolution, component preparation and
 semantic similarities, then imports the graphs into Neo4j. After importing the
 graphs, it calculates component contributions once and saves project and
 component bus-factor analysis for each successful repository.
+It then compares each project with Truck-Factor at the same snapshot and saves
+`dataset/comparisons/<repo>/<snapshot-sha>.json`, including project contributors
+and the component contributors from that run's saved analysis. Truck-Factor
+failures are recorded in the comparison and batch warnings while Repo Atlas
+results and processing of other repositories continue. Matching baseline caches
+are reused; the Repo Atlas comparison reflects the current `--p` setting.
 
 Raw exports in `dataset/output/`, snapshot metadata and structures must already
 exist. Configure `GITHUB_TOKEN` or `GH_TOKEN` for uncached enrichment, the selected
@@ -121,7 +153,9 @@ the command after a failure reuses those artifacts and enrichment checkpoints.
 The terminal shows each stage. Detailed logs and a persistent `summary.json`
 appear under `results/.pipeline/batch-<run-id>/`. The report records completed,
 reused and explicitly skipped stages, warnings, and failures per repository.
-Results are `results/<repo>/project.json` and `results/<repo>/analysis.json`.
+For the frozen evaluation cohort, results are stored alongside judge outputs at
+`results/evaluation/<owner>--<repo>/project.json` and `analysis.json`.
+Other datasets use `results/<dataset>/project.json` and `analysis.json`.
 The latter includes all component bus factors at the selected threshold.
 
 Unsupported primary languages are skipped. A repository failure does not stop
@@ -135,6 +169,66 @@ Inside a rebuilt and running Compose API container, the equivalent command is:
 ```sh
 rtk proxy docker compose exec -T api python run_pipeline.py --provider genai
 ```
+
+## Compare Repo Atlas with Truck-Factor
+
+Adding a repository through the backend pipeline now runs the bundled
+`Truck-Factor` tool automatically against the same selected commit, before
+clustering. No frontend configuration is required. Baseline failures are saved
+without stopping Repo Atlas processing. After project analysis, the comparison
+is updated with both scores and their difference (Repo Atlas minus Truck-Factor).
+
+Outputs are kept outside the frontend's results files:
+
+- `dataset/comparisons/<dataset>/<snapshot-sha>.json`: both project methods,
+  contributors, thresholds, provenance, comparison notes, and score difference.
+- `dataset/truck_factor/<dataset>/<snapshot-sha>/baseline.json`: cached baseline.
+- `dataset/truck_factor/<dataset>/<snapshot-sha>/stdout.txt`: successful Java output.
+
+Within comparison JSON, `repo_atlas.project_truck_factor_contributors` lists the
+selected project contributors. `repo_atlas.component_contributors` contains a
+separate entry for each component, with its name, bus factor, selected contributor
+names, developer records, and score source. Component selections reuse saved
+analysis at matching weights and threshold, or query the existing Neo4j graph.
+If component scores are unavailable, the list is empty and
+`component_contributors_status` is `unavailable`. This only changes the comparison
+format; frontend and existing project result formats remain unchanged.
+
+To generate a comparison for an existing collected dataset, without rerunning
+clustering or requiring Neo4j, run from the project root:
+
+```sh
+rtk proxy .venv/bin/python -m api.truck_factor github-1058325078-Movie-Recommendation-Model
+```
+
+This recalculates Repo Atlas's project result from the existing activity exports
+at the default weights and 0.5 contribution-loss threshold, then compares it with
+Truck-Factor. It also refreshes `project.json` in the dataset's results folder
+(under `results/evaluation/<owner>--<repo>/` for the frozen cohort). A failed baseline
+produces a comparison with `status: failed`, no score difference, and a nonzero CLI
+exit code. A pending Repo Atlas result means the main pipeline has not reached
+project analysis yet. Snapshot files are retained across imports.
+
+Host execution needs Git, Bash, AWK, Java, and Maven. Set `JAVA_HOME` if Java is
+not available through your shell. The JAR is built automatically on first use
+and rebuilt when the tool fingerprint changes. Rebuild the API Docker image to
+include its Maven-built JAR and Java runtime:
+
+```sh
+rtk proxy docker compose up -d --build api
+rtk proxy docker compose exec -T api python -m api.truck_factor github-1058325078-Movie-Recommendation-Model
+```
+
+The baseline uses a full clone checked out at the exact selected SHA. It retains
+the upstream alias and file-filter files, with Linguist disabled. The cache
+fingerprint covers Java sources, scripts, Maven build settings, aliases, filters,
+and configuration. Its default `PrunedGreedyTruckFactor` algorithm hardcodes
+remaining file coverage below 50%; `tfCoverage` does not control that algorithm.
+The methods measure different things: file authorship versus weighted activity.
+PR commits, file scope, and identity resolution can also differ. The comparison
+does not treat either result as ground truth or imply matching developer names
+are verified shared identities. The full `run_pipeline.py` command includes the
+comparison automatically; use the standalone comparison command for backfills.
 
 ## Extract developers
 
@@ -573,7 +667,7 @@ is unavailable, an explicitly labeled illustrative sample is shown. Use
 
 ### Bus factor analysis
 
-Project analysis reads `results/<repo>/project.json` produced by the existing
+Project analysis reads `project.json` from the dataset's results folder, produced by the existing
 calculator. Generate or refresh it with:
 
 ```sh
