@@ -2,8 +2,11 @@ import json
 import math
 from pathlib import Path
 
+from config import repository_results
+
 from config import DATASET_DIR, OUTPUT_DIR, ROOT
-from data_preprocessing.developers import gather_authors, normalize_email
+from data_preprocessing.developers import (account_bot_status, account_profiles,
+                                          gather_authors, normalize_email)
 from data_preprocessing.reviews import require_review_coverage
 from utils import connect_to_db
 
@@ -32,7 +35,7 @@ def component_bus_factor(repo: str, component: str,p: float = 0.5) -> tuple[int,
     Scores are the original normalized fractions from weighted_degree; removals
     are simulated without changing the graph or renormalizing scores. p must be
     in [0, 1). Ties use GitHub ID order. Components without positive scores return
-    (0, []). Save the result to results/<repo>/component/<component>.json
+    (0, []). Save the result to the dataset's results/component/<component>.json
     and print the same JSON to the terminal. Contributor identifiers use each
     developer's name, falling back to email and then GitHub username.
     """
@@ -112,7 +115,7 @@ def component_bus_factor(repo: str, component: str,p: float = 0.5) -> tuple[int,
         "contribution_loss": math.fsum(scores),
         "reviews_collected": all(row["collected"] for row in metadata),
     }
-    destination = Path(ROOT) / "results" / repo / "component" / f"{component}.json"
+    destination = repository_results(ROOT, repo) / "component" / f"{component}.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     result_json = json.dumps(result, indent=2, ensure_ascii=False)
     destination.write_text(result_json + "\n", encoding="utf-8")
@@ -120,127 +123,25 @@ def component_bus_factor(repo: str, component: str,p: float = 0.5) -> tuple[int,
     return len(contributors), contributors
 
 
-def project_contribution_scores(repo: str, *, output_dir=None, dataset_dir=None) -> list[dict]:
-    """Return descending project scores from exports, counting each activity once.
+def project_contribution_scores(repo: str, *, output_dir=None, dataset_dir=None,
+                                include_bots=False, evidence=None) -> list[dict]:
+    """Score snapshot-reachable implementation and eligible dated participation.
 
-    Requires repository output; enrichment and PR reviews are optional. All project participants
-    are included, including contributors without commits or component matches.
-    Known GitHub IDs combine multiple author emails; unresolved emails stay
-    separate. Commit counts include repository history and PR commits.
+    Unmerged PR reviews/discussions remain eligible; PR-only commits supply no
+    implementation credit. The same project evidence feeds judge profiles.
     """
-    if not repo or repo in {".", ".."} or any(c in repo for c in "/\\"):
-        raise ValueError("repo must be a name, not a path")
-    with (Path(output_dir or OUTPUT_DIR) / f"{repo}.json").open(encoding="utf-8") as source:
-        data = json.load(source)
-    enrichment_path = Path(dataset_dir or DATASET_DIR) / "enrichment" / f"{repo}.json"
-    enrichment = json.loads(enrichment_path.read_text()) if enrichment_path.exists() else {}
-
-    authors, _ = gather_authors(data)
-    ids_by_email = {author["email"]: author["github_id"] for author in authors}
-    developers = {}
-    fields = ("n_commits", "n_prs_open", "n_prs_close", "n_comments", "n_issue_comments", "n_reviews")
-
-    def developer(profile):
-        profile = profile or {}
-        email = normalize_email(profile.get("email"))
-        github_id = profile.get("id")
-        if github_id is None:
-            github_id = ids_by_email.get(email)
-        if github_id is None and not email:
-            raise ValueError("Activity author has neither a GitHub ID nor an email")
-        key = ("github", github_id) if github_id is not None else ("email", email)
-        entry = developers.setdefault(key, {
-            "github_id": github_id, "username": None, "name": None,
-            "email": None, "emails": [], **dict.fromkeys(fields, 0),
-        })
-        for field in ("username", "name"):
-            if profile.get(field):
-                entry[field] = profile[field]
-        if email and email not in entry["emails"]:
-            entry["emails"].append(email)
-            entry["emails"].sort()
-            entry["email"] = entry["emails"][0]
-        return entry
-
-    # Register profiles first so commit-only records can inherit names/logins.
-    for item in [*(data.get("prs") or []), *(data.get("issues") or [])]:
-        profiles = [item.get("created_by") or {}, *(item.get("assignees") or [])]
-        profiles.extend(comment.get("author") or {} for comment in item.get("comments") or [])
-        for profile in profiles:
-            if profile.get("id") is not None or normalize_email(profile.get("email")):
-                developer(profile)
-
-    seen_commits = set()
-    commits = list(data.get("commits") or [])
-    for pr in data.get("prs") or []:
-        commits.extend(pr.get("commits") or [])
-    for commit in commits:
-        commit_hash = commit.get("commit_hash")
-        if not commit_hash:
-            raise ValueError("Cannot deduplicate a commit without commit_hash")
-        if commit_hash in seen_commits:
-            continue
-        seen_commits.add(commit_hash)
-        developer({"email": commit.get("author_email"),
-                   "name": commit.get("author_name")})["n_commits"] += 1
-
-    pr_ids = set()
-    for collection, comment_field in (("prs", "n_comments"), ("issues", "n_issue_comments")):
-        seen_items, seen_comments = set(), set()
-        for item in data.get(collection) or []:
-            item_id = item.get("id")
-            if item_id is None:
-                raise ValueError(f"Cannot deduplicate {collection} without an ID")
-            if item_id not in seen_items:
-                seen_items.add(item_id)
-                if collection == "prs":
-                    pr_ids.add(item_id)
-                    developer(item.get("created_by"))["n_prs_open"] += 1
-            for index, comment in enumerate(item.get("comments") or []):
-                # Older exports may lack comment IDs; preserve separate entries
-                # while deduplicating repeated copies of the same parent record.
-                key = ("id", comment["id"]) if comment.get("id") is not None else ("position", item_id, index)
-                if key not in seen_comments:
-                    seen_comments.add(key)
-                    developer(comment.get("author"))[comment_field] += 1
-
-    seen_closures = set()
-    for pr in enrichment.get("prs") or []:
-        pr_id = pr.get("id")
-        if pr_id in pr_ids and pr_id not in seen_closures and pr.get("closed_by"):
-            seen_closures.add(pr_id)
-            developer(pr["closed_by"])["n_prs_close"] += 1
-
-    seen_reviews = set()
-    for pr in enrichment.get("prs") or []:
-        if pr["id"] not in pr_ids:
-            continue
-        for review in pr.get("reviews") or []:
-            if review["review_id"] not in seen_reviews:
-                seen_reviews.add(review["review_id"])
-                developer(review["user"])["n_reviews"] += 1
-
-    entries = []
-    for entry in developers.values():
-        entry["weighted_score"] = (5 * entry["n_commits"] + 4 * entry["n_prs_open"]
-                                   + 4 * entry["n_prs_close"] + 2 * entry["n_comments"]
-                                   + entry["n_issue_comments"] + 3 * entry["n_reviews"])
-        if entry["weighted_score"] > 0:
-            entries.append(entry)
-    total = sum(entry["weighted_score"] for entry in entries)
-    for entry in entries:
-        entry["contribution"] = entry["weighted_score"] / total
-    return sorted(entries, key=lambda entry: (
-        -entry["weighted_score"], entry["github_id"] is None,
-        entry["github_id"] if entry["github_id"] is not None else 0, entry["email"] or "",
-    ))
+    from data_preprocessing.project_evidence import load_project_evidence
+    evidence = evidence or load_project_evidence(repo, output_dir=output_dir, dataset_dir=dataset_dir)
+    return evidence.counts(include_bots=include_bots)
 
 
 def project_bus_factor(repo: str, p: float = 0.5) -> tuple[int, list[str]]:
-    """Print and save project scores and greedy bus factor to results/<repo>/project.json."""
+    """Print and save project scores and greedy bus factor to the dataset's project.json."""
     if not math.isfinite(p) or not 0 <= p < 1:
         raise ValueError("p must be a finite contribution fraction in [0, 1)")
-    entries = project_contribution_scores(repo)
+    from data_preprocessing.project_evidence import load_project_evidence
+    evidence = load_project_evidence(repo)
+    entries = project_contribution_scores(repo, evidence=evidence)
     # Preserve truthful provenance for older API processes reading new results.
     # This flag does not gate scoring when collection is missing or incomplete.
     reviews_collected = False
@@ -266,8 +167,9 @@ def project_bus_factor(repo: str, p: float = 0.5) -> tuple[int, list[str]]:
         "reviews_available": any(entry["n_reviews"] > 0 for entry in entries),
         "reviews_collected": reviews_collected,
         "project_contribution_scores": entries,
+        "evidence_provenance": evidence.provenance,
     }
-    destination = Path(ROOT) / "results" / repo / "project.json"
+    destination = repository_results(ROOT, repo) / "project.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     result_json = json.dumps(result, indent=2, ensure_ascii=False)
     destination.write_text(result_json + "\n", encoding="utf-8")
