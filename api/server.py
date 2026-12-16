@@ -445,14 +445,35 @@ def repository_pr_ids(path, modified_ns, size):
     return [pr["id"] for pr in source.get("prs") or []]
 
 
-def component_recommendations(repo, component_id, strategy="contribution", k=5,
+def component_recommendations(repo, component_id, strategy="readiness", k=5,
                               threshold=.1, weights=None, similarity_weight=1, coverage_weight=1):
     from api.recommendations import rank_recipients, validate_settings
-    repo = valid_repo(repo)
     validate_settings(strategy, k, threshold, similarity_weight, coverage_weight)
-    weights = validate_weights(weights)
+    repo = valid_repo(repo)
     if not component_id or len(component_id) > 250:
         raise ValueError("Select a valid component for knowledge transfer.")
+    components, metadata, weights = recommendation_inputs(repo, weights)
+    selected = next((c for c in metadata if c["id"] == component_id), None)
+    if not selected:
+        raise ValueError("Component not found in the selected repository. Refresh analysis.")
+    similarities, reason = component_similarities(repo, metadata, component_id)
+    result = rank_recipients(components, component_id, strategy, k, threshold,
+                             similarity_weight, coverage_weight, similarities)
+    if not result["semantic_available"] and reason is None:
+        reason = "Semantic data does not cover every eligible developer's known components. Reprocess this repository."
+    notes = []
+    if not any(weights.values()):
+        notes.append("All activity weights are zero. No developers meet the knowledge threshold.")
+    return {**result, "repo": repo, "component": {"id": component_id, "name": selected["name"]},
+            "strategy": strategy, "k": k, "knowledge_threshold": threshold, "weights": weights,
+            "similarity_weight": similarity_weight, "coverage_weight": coverage_weight,
+            "semantic_reason": reason, "notes": notes}
+
+
+def recommendation_inputs(repo, weights=None):
+    """Read the complete, repository-scoped inputs shared by UI and evaluation."""
+    repo = valid_repo(repo)
+    weights = validate_weights(weights)
     # PR nodes use global GitHub IDs, while component nodes can be shared. The
     # repository export provides the complete scoped PR identity set.
     try:
@@ -468,9 +489,6 @@ def component_recommendations(repo, component_id, strategy="contribution", k=5,
                    (c.reviews_collected = true AND $repo IN coalesce(c.review_repositories, [])) AS reviews_collected
         """, timeout=30), prefix=repo + ":", repo=repo, routing_="r")
         metadata = [dict(r) for r in records]
-        selected = next((c for c in metadata if c["id"] == component_id), None)
-        if not selected:
-            raise ValueError("Component not found in the selected repository. Refresh analysis.")
         records, _, _ = db.execute_query(Query(recommendation_activity_query(), timeout=30),
                                          prefix=repo + ":", pr_ids=pr_ids, routing_="r")
     raw = {c["id"]: [] for c in metadata}
@@ -478,18 +496,7 @@ def component_recommendations(repo, component_id, strategy="contribution", k=5,
         entry = dict(record)
         raw[entry.pop("component_id")].append(entry)
     components = {key: weighted_entries(entries, weights) for key, entries in raw.items()}
-    similarities, reason = component_similarities(repo, metadata, component_id)
-    result = rank_recipients(components, component_id, strategy, k, threshold,
-                             similarity_weight, coverage_weight, similarities)
-    if not result["semantic_available"] and reason is None:
-        reason = "Semantic data does not cover every eligible developer's known components. Reprocess this repository."
-    notes = []
-    if not any(weights.values()):
-        notes.append("All activity weights are zero. No developers meet the knowledge threshold.")
-    return {**result, "repo": repo, "component": {"id": component_id, "name": selected["name"]},
-            "strategy": strategy, "k": k, "knowledge_threshold": threshold, "weights": weights,
-            "similarity_weight": similarity_weight, "coverage_weight": coverage_weight,
-            "semantic_reason": reason, "notes": notes}
+    return components, metadata, weights
 
 
 def query_graph(query, repo):
@@ -568,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, component_impact(repo, args.get("component_id", [""])[0], float(args.get("p", ["0.5"])[0]), {key: float(args.get(key, [str(default)])[0]) for key, default in DEFAULT_WEIGHTS.items()}))
             if url.path == "/api/component-recommendations":
                 return self.reply(200, component_recommendations(
-                    repo, args.get("component_id", [""])[0], args.get("strategy", ["contribution"])[0],
+                    repo, args.get("component_id", [""])[0], args.get("strategy", ["readiness"])[0],
                     int(args.get("k", ["5"])[0]), float(args.get("knowledge_threshold", ["0.1"])[0]),
                     {key: float(args.get(key, [str(default)])[0]) for key, default in DEFAULT_WEIGHTS.items()},
                     float(args.get("similarity_weight", ["1"])[0]), float(args.get("coverage_weight", ["1"])[0])))
