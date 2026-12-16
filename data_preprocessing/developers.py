@@ -3,9 +3,45 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import re
+from functools import lru_cache
 from config import DATASET_DIR
 def normalize_email(value):
     return (value or "").strip().lower()
+
+
+@lru_cache(maxsize=1)
+def reviewed_automation():
+    records = json.loads(Path(__file__).with_name('automation_accounts.json').read_text())
+    return {str(record['github_id']): record for record in records['accounts']}
+
+
+def account_bot_status(profile):
+    """Return observed bot status; an unclassified account remains unknown."""
+    identifier = profile.get('id') if profile.get('id') is not None else profile.get('github_id')
+    if str(identifier) in reviewed_automation():
+        return True
+    if profile.get('is_bot') is True or profile.get('type') == 'Bot' or profile.get('account_type') == 'Bot':
+        return True
+    # GitHub's reserved bot suffix is also present in older profile exports.
+    if any(str(profile.get(field) or '').casefold().endswith('[bot]')
+           for field in ('username', 'login', 'name')):
+        return True
+    if profile.get('is_bot') is False or profile.get('type') == 'User' or profile.get('account_type') == 'User':
+        return False
+    return None
+
+
+def account_profiles(value):
+    """Visit account observations, including enrichment-only closers and reviewers."""
+    if isinstance(value, dict):
+        if value.get('id') is not None and any(key in value for key in ('type', 'username', 'login', 'is_bot')):
+            yield value
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                yield from account_profiles(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from account_profiles(child)
 
 
 def gather_authors(data):
@@ -19,6 +55,7 @@ def gather_authors(data):
     authors = {}
     files = defaultdict(set)
     seen_commits = set()
+    explicit_ids = defaultdict(set)
     missing = {"commits_without_email": 0, "prs_opened": 0,
                "pr_comments": 0, "issue_comments": 0}
     commits = list(data.get("commits") or [])
@@ -34,6 +71,8 @@ def gather_authors(data):
         if not email:
             missing["commits_without_email"] += 1
             continue
+        if commit.get("author_github_id") is not None:
+            explicit_ids[email].add(commit["author_github_id"])
         author = authors.setdefault(email, {
             "name": commit.get("author_name"), "email": email,
             "github_id": None, "files_touched": [], "total_commits": 0,
@@ -52,6 +91,8 @@ def gather_authors(data):
         profiles.extend(comment.get("author") or {}
                         for comment in item.get("comments") or [])
     ids_by_email = defaultdict(set)
+    for email, identifiers in explicit_ids.items():
+        ids_by_email[email].update(identifiers)
     ids_by_username = defaultdict(set)
     for profile in profiles:
         github_id = profile.get("id")
