@@ -15,5 +15,8 @@ results
 # Frontend dependencies and generated output
 node_modules/
 *.tsbuildinfo
-evaluation
+/evaluation/*
+!/evaluation/transfer_judge.py
+!/evaluation/test_transfer_judge.py
+!/evaluation/transfer_judge.md
 .DS_Store
