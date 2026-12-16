@@ -10,6 +10,8 @@ import re
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from config import repository_results
 from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
@@ -177,8 +179,11 @@ def validate_weights(weights=None):
 
 def weighted_entries(entries, weights):
     """Reweight raw activities, then normalize within this project or component."""
+    from data_preprocessing.developers import account_bot_status
     scored = []
     for entry in entries:
+        if account_bot_status(entry) is True:
+            continue
         # Older exports/scores can omit optional review counts entirely.
         entry = {**entry, "n_reviews": 0 if entry.get("n_reviews") is None else entry["n_reviews"]}
         if any(entry.get(field) is None for field in ACTIVITY_FIELDS.values()):
@@ -236,29 +241,43 @@ def analysis(repo, p, weights=None):
     if not math.isfinite(p) or not 0 <= p < 1:
         raise ValueError("The contribution threshold must be between 0 and 1 (exclusive of 1).")
     weights = validate_weights(weights)
-    directory = ROOT / "results" / repo
+    directory = repository_results(ROOT, repo)
     project = None
     notes = []
     if not any(weights.values()):
         notes.append("All activity weights are zero. No contributions are counted, so bus factors are zero.")
     saved = directory / "project.json"
     project_reviews = False
+    from data_preprocessing.project_evidence import load_project_evidence, compatible_project_cache
+    try:
+        project_evidence = load_project_evidence(repo, output_dir=ROOT/'dataset/output', dataset_dir=ROOT/'dataset')
+    except (OSError, ValueError, KeyError, TypeError):
+        project_evidence = None
     if saved.exists():
         data = json.loads(saved.read_text())
         if "project_contribution_scores" in data:
             try:
+                if project_evidence is None or not compatible_project_cache(data, project_evidence):
+                    raise ValueError('Saved project counts do not match current snapshot evidence; recalculating.')
+                if any('is_bot' not in entry for entry in data['project_contribution_scores']):
+                    raise ValueError('Saved scores lack bot metadata; rebuilding from repository activity.')
                 entries = weighted_entries(data["project_contribution_scores"], weights)
                 project_reviews = any(e["n_reviews"] > 0 for e in entries)
-                project = {**bus_factor(entries, p), "source": "Reweighted project activity counts"}
+                project = {**bus_factor(entries, p), "source": "Reweighted project activity counts",
+                           "evidence_provenance": project_evidence.provenance}
             except ValueError as exc:
                 notes.append(str(exc))
     if project is None:
         try:
+            if project_evidence is None:
+                raise ValueError('Current project snapshot evidence is unavailable.')
             from coverage.coverage import project_contribution_scores
             entries = weighted_entries(project_contribution_scores(
-                repo, output_dir=ROOT / "dataset/output", dataset_dir=ROOT / "dataset"), weights)
+                repo, output_dir=ROOT / "dataset/output", dataset_dir=ROOT / "dataset",
+                evidence=project_evidence), weights)
             project_reviews = any(e["n_reviews"] > 0 for e in entries)
-            project = {**bus_factor(entries, p), "source": "Reweighted repository activity export"}
+            project = {**bus_factor(entries, p), "source": "Reweighted repository activity export",
+                       "evidence_provenance": project_evidence.provenance}
         except (OSError, ValueError, KeyError, TypeError):
             notes.append(f"Project activity unavailable. Prepare the repository export or run: python -m coverage.coverage {repo}")
     components = []
