@@ -1,4 +1,4 @@
-"""Run enrichment, component preparation, Neo4j import and bus-factor analysis.
+"""Run enrichment, component preparation, Neo4j import and bus-factor comparisons.
 
 Run from the host or API container: python run_pipeline.py --provider genai
 Raw exports and historical snapshot metadata must already exist in dataset/.
@@ -12,13 +12,15 @@ import json
 import math
 import os
 from pathlib import Path
+
+from config import repository_results
 import re
 import tempfile
 import uuid
 
 ROOT = Path(__file__).resolve().parent
 PROVIDERS = ("genai", "groq", "ollama")
-STAGES = ("enrichment", "authors", "cluster", "similarity", "graph", "centrality", "analysis")
+STAGES = ("enrichment", "authors", "cluster", "similarity", "graph", "centrality", "analysis", "comparison")
 
 
 def now():
@@ -130,7 +132,9 @@ def prepare_clusters(context, args, root):
     summarizer.check_model()
     output = root / "dataset/semarc_clusters"
     output.mkdir(parents=True, exist_ok=True)
-    process_repo(context["repo"], context["metadata"], context["language"], output, summarizer)
+    process_repo(context["repo"], context["metadata"], context["language"], output, summarizer,
+                 summary_workers=context["project"].get("summary_workers", 1),
+                 requests_per_minute=context["project"].get("summary_requests_per_minute"))
 
 
 def prepare_similarity(context, args, root):
@@ -168,8 +172,25 @@ def analyze(context, args, root):
         raise ValueError("Analysis could not read project and component scores. " + " ".join(result["notes"]))
     if any("Saved component result" in component.get("source", "") for component in result["components"]):
         raise ValueError("Component analysis fell back to saved results; reconnect to Neo4j and retry.")
-    write_json(root / "results" / context["repo"] / "analysis.json", result)
+    write_json(repository_results(root, context["repo"]) / "analysis.json", result)
     return {"project_bus_factor": result["project"]["bus_factor"], "components": len(result["components"])}
+
+
+def compare_methods(context, args, root):
+    from api.truck_factor import compare
+    repo, metadata = context["repo"], context["metadata"]
+    # Analysis just saved both project scores and component selections at args.p.
+    # The adapter reads that saved analysis instead of querying Neo4j again.
+    project = read_json(repository_results(root, repo) / "project.json")
+    if project.get("p") != args.p:
+        raise ValueError("Project result does not match the selected comparison threshold.")
+    report = compare(repo, metadata, project, root=root)
+    destination = root / "dataset/comparisons" / repo / f"{metadata['selected_commit']}.json"
+    baseline = report["truck_factor"]
+    if baseline["status"] != "completed":
+        raise RuntimeError(f"Truck-Factor baseline failed: {baseline.get('error', 'unknown error')}. Comparison saved to {destination}")
+    return {"comparison_path": str(destination), "truck_factor": baseline["bus_factor"],
+            "bus_factor_difference": report["bus_factor_difference"]}
 
 
 def dry_run(projects, args, root):
@@ -184,7 +205,7 @@ def dry_run(projects, args, root):
             cluster = context["cluster_dir"] / "cluster_result.json"
             action = "reuse validated clusters if available" if cluster.exists() and not args.recluster else "generate clusters"
             enrichment = "skip enrichment" if args.skip_enrichment else "enrich or reuse matching enrichment"
-            print(f"[PLAN] {project['name']} ({context['language']}): {enrichment}; resolve authors; {action}; prepare similarities; build graph; score; analyze", flush=True)
+            print(f"[PLAN] {project['name']} ({context['language']}): {enrichment}; resolve authors; {action}; prepare similarities; build graph; score; analyze; compare with Truck-Factor", flush=True)
         except (OSError, ValueError, KeyError, TypeError) as error:
             failures += 1
             print(f"[FAILED] {project['name']}: {safe_error(error)}", flush=True)
@@ -287,6 +308,7 @@ def run_batch(projects, args, root=ROOT):
                     outcome["completed_stages"].append("centrality")
                     try:
                         stage(outcome, "analysis", analyze, contexts[outcome["name"]])
+                        stage(outcome, "comparison", compare_methods, contexts[outcome["name"]], optional=True)
                         outcome["status"] = "completed"
                         print(f"[{outcome['name']}] COMPLETED: project bus factor {outcome['project_bus_factor']}, {outcome['components']} components", flush=True)
                         save()
