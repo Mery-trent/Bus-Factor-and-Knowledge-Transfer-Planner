@@ -92,11 +92,17 @@ export function demoRecommendations(componentId: string, strategy: Recommendatio
     const similarity = known.reduce((sum, c) => sum + c.activity * Math.exp(-Math.abs(c.index - targetIndex) / 3), 0) /
       known.reduce((sum, c) => sum + c.activity, 0);
     const growth = 1 / known.length, gain = threshold - share;
-    const score = strategy === "contribution" ? gain : strategy === "coverage" ? growth :
+    const activity = components.reduce((sum, c) =>
+      sum + (c.all_developers?.find(e => e.developer_id === developerId)?.weighted_score ?? 0), 0);
+    const score = strategy === "readiness" ? activity : strategy === "contribution" ? gain : strategy === "coverage" ? growth :
       (similarityWeight * similarity + coverageWeight * growth) / (similarityWeight + coverageWeight);
     candidates.push({ developer_id: developerId, name: people[d], current_contribution: share,
       contribution_gain: gain, known_components: known.length, known_components_after: known.length + 1,
-      coverage_growth: growth, similarity, score });
+      coverage_growth: growth, similarity, score, ...(strategy === "readiness" ? { weighted_activity: activity } : {}) });
+  }
+  if (strategy === "readiness") {
+    const highest = Math.max(0, ...candidates.map(c => c.score));
+    for (const c of candidates) c.score = highest ? c.score / highest : 0;
   }
   candidates.sort((a, b) => b.score - a.score || a.developer_id.localeCompare(b.developer_id));
   return { component: target, strategy, candidates: candidates.slice(0, k), eligible_count: candidates.length,
