@@ -1,7 +1,9 @@
 """Run enrichment, component preparation, Neo4j import and bus-factor comparisons.
 
 Run from the host or API container: python run_pipeline.py --provider genai
-Raw exports and historical snapshot metadata must already exist in dataset/.
+The batch pipeline uses local raw exports and historical snapshot metadata.
+Use reproduce-evaluations to restore frozen inputs and verify every study.
+Use fetch-evaluation-data to restore the inputs separately.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from pathlib import Path
 
 from config import repository_results
 import re
+import sys
 import tempfile
 import uuid
 
@@ -332,6 +335,10 @@ def run_batch(projects, args, root=ROOT):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in {"fetch-evaluation-data", "reproduce-evaluations"}:
+        from evaluation.replay_bundle import main as evaluation_command
+        return evaluation_command(ROOT, argv[0], argv[1:])
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", action="append", help="Exact dataset name; repeat to select several, omit for all")
     parser.add_argument("--dataset", type=Path, default=ROOT / "dataset/truck_factors.json", help="Repository catalog JSON")
