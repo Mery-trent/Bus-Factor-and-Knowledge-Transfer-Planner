@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "policy": "Source extraction decisions cite original maintainer responses; ambiguous or unrecovered lists remain unavailable. No score-dependent label selection.",
+  "repositories": {
+    "nicolasgramlich-AndEngine": {"comments": [136904337], "logins": ["nicolasgramlich"], "basis": "Response identifies repository owner as the missing maintainer."},
+    "androidannotations-androidannotations": {"comments": [131442279,136862175], "logins": ["yDelouis","WonderCsabo"], "basis": "Maintainers distinguish departed founders from the two active maintainers; final response confirms TF number."},
+    "electron-electron": {"comments": [130049909], "logins": ["zcbenz"], "basis": "Maintainer explicitly agrees with named developer and departure impact."},
+    "sandstorm-io-capnproto": {"comments": [126777623], "logins": ["kentonv"], "basis": "Named developer confirms identity and discusses departure impact."},
+    "celluloid-celluloid": {"comments": [128271243], "logins": ["digitalextremist"], "basis": "Respondent identifies himself as active maintainer instead of the original author."},
+    "chef-chef": {"comments": [129968638,129998363], "logins": ["jkeiser","lamont-granquist","btm","jaym"], "basis": "Response identifies John and Lamont plus btm and jaym as active core developers; original departed developers are distinguished."},
+    "d3-d3": {"comments": [128763883], "logins": ["mbostock"], "basis": "Named developer confirms main-developer attribution; departure counterfactual remains explicitly speculative."},
+    "pallets-flask": {"comments": [139386547], "logins": ["untitaker"], "basis": "Response identifies untitaker as main contributor rather than the historical author."},
+    "alexreisner-geocoder": {"comments": [138376367], "logins": ["alexreisner"], "basis": "Named developer confirms attribution and qualifies departure impact."},
+    "gruntjs-grunt": {"comments": [129359092], "logins": ["cowboy"], "basis": "Maintainer agrees with attribution and initial departure impact."},
+    "ipython-ipython": {"comments": [129657857,129686242,129963706], "status": "unresolved_reference_set", "basis": "Publication reports five, but retrieved responses do not establish the local five-person list; no fifth person is invented."},
+    "Leaflet-Leaflet": {"comments": [128345099,128362419], "logins": ["mourner"], "basis": "Maintainers agree with named developer and qualify resilience."},
+    "less-less.js": {"comments": [128349072,128451876], "logins": ["lukeapage"], "basis": "Maintainers agree with named developer while explaining refactoring and maintenance limitations."},
+    "mailpile-Mailpile": {"comments": [128353063,128356168], "names": ["Bjarni Runar Einarsson"], "logins": ["BjarniRunar"], "basis": "Both original named author and active maintainer reject Brennan Novak; Bjarni explicitly states TF remains one if he leaves."},
+    "dropwizard-metrics": {"comments": [131888966], "logins": ["ryantenney"], "basis": "Response explicitly identifies the current main developer instead of departed historical author."},
+    "netty-netty": {"comments": [128775294,130411010], "logins": ["trustin","normanmaurer"], "basis": "Maintainers confirm the two named developers and departure impact."},
+    "SFTtech-openage": {"comments": [128351066], "logins": ["mic-e","TheJJ"], "basis": "Maintainer agrees with the two-person attribution and describes both departures."},
+    "facebook-osquery": {"comments": [128477750], "logins": ["theopolis","marpaia"], "basis": "Maintainer explicitly confirms the two-person engineering team and joint departure impact."},
+    "thoughtbot-paperclip": {"comments": [134237075], "logins": ["jyurek"], "basis": "Maintainer agrees with first two survey questions and explains organizational backup."},
+    "powerline-powerline": {"comments": [128411307], "logins": ["ZyX-I"], "basis": "Named developer confirms attribution and likely departure impact."},
+    "puphpet-puphpet": {"comments": [128196155], "logins": ["jtreminio"], "basis": "Named developer confirms attribution and qualifies project versus ecosystem impact."},
+    "requirejs-requirejs": {"comments": [128070988], "logins": ["jrburke"], "basis": "Named developer confirms attribution and likely departure impact."},
+    "ReactiveX-RxJava": {"comments": [128577740], "logins": ["benjchristensen"], "basis": "Named developer confirms main attribution and release bottleneck while describing growing backup capacity."},
+    "saltstack-salt": {"comments": [130004818], "basis": "Maintainer agrees with listed developers, with explicit modularity and proficiency caveats; other maintainers challenge authorship percentages."},
+    "bjorn-tiled": {"comments": [127010002], "logins": ["bjorn"], "basis": "Named developer explicitly confirms identity and discusses project continuity."},
+    "Respect-Validation": {"comments": [129198652], "logins": ["gaigalas","henriquemoody",null], "basis": "Maintainer confirms original two and explicitly adds Augusto Pascutti for maintenance and decisions. No unsupported GitHub login is assigned to Augusto."}
+  }
+}
